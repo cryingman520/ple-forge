@@ -37,6 +37,7 @@ import hashlib
 import json
 import os
 import posixpath
+import random
 import re
 import sys
 import time
@@ -105,7 +106,7 @@ KEEP_RECENT_RESULTS = 12
 FINISH_MARGIN_SEC = 180
 CHECK_SHARE = 0.20
 MIN_VERIFY_SEC = 180
-RETRY_WAITS = (5, 15, 30, 60, 120)
+RETRY_WAITS = (5, 15, 30, 60, 90, 120, 120, 120)
 MIN_OUTPUT = 1024
 UNREAD_KEEP = 600
 CONTEXT_MARGIN = 1024
@@ -1117,14 +1118,15 @@ class RoleAgent:
       wait = next(waits, None)
       if wait is None:
         raise failure
+      wait = wait + random.uniform(0.5, 3.5)
       left = self.session.time_left()
       if left is not None and left - wait < reserve:
         await self.session.log(
-            f"model call failed ({str(failure)[:240]}); no time to wait {wait}s"
+            f"model call failed ({str(failure)[:240]}); no time to wait {wait:.0f}s"
         )
         raise OutOfTime(str(failure)[:240]) from failure
       await self.session.log(
-          f"model call failed ({str(failure)[:240]}); retry in {wait}s"
+          f"model call failed ({str(failure)[:240]}); retry in {wait:.1f}s"
       )
       await asyncio.sleep(wait)
 
