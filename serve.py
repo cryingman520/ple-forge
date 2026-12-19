@@ -69,12 +69,13 @@ def _env_bool(name: str, default: bool = True) -> bool:
 def _resolve_effort(setting: str) -> str | None:
   if any(m in MODEL.lower() for m in NO_EFFORT_MODELS):
     return None
-  val = (setting or "auto").strip().lower()
+  val = (setting or "high").strip().lower()
   if val in ("none", "off", ""):
     return None
   if val == "auto":
-    return "max" if any(m in MODEL.lower() for m in MAX_EFFORT_MODELS) else "high"
-  # Gemini models refuse "max" on some routes; clamp to "high".
+    # "high" is Pareto-optimal across both Gemini 4 and Claude 5; "max" can
+    # exhaust output token budgets on hidden thinking if MAX_OUTPUT_TOKENS <= 16k.
+    return "high"
   if "gemini" in MODEL.lower() and val in ("max", "xhigh"):
     return "high"
   return val
@@ -84,25 +85,27 @@ ENABLE_ENG_TOOLS = _env_bool("ENABLE_ENG_TOOLS", True)
 ENABLE_LEDGER = _env_bool("ENABLE_LEDGER", True)
 ENABLE_VERIFIER = _env_bool("ENABLE_VERIFIER", True)
 ENABLE_GUARDRAILS = _env_bool("ENABLE_GUARDRAILS", True)
+ENABLE_PREMATURE_STOP_GUARD = _env_bool("ENABLE_PREMATURE_STOP_GUARD", True)
 ENABLE_ADAPTIVE_EFFORT = _env_bool("ENABLE_ADAPTIVE_EFFORT", True)
 
 MAX_VERIFY_ROUNDS = int(os.environ.get("MAX_VERIFY_ROUNDS", "2"))
+MAX_AUDITOR_TURNS = int(os.environ.get("MAX_AUDITOR_TURNS", "14"))
 VERIFY_MIN_TOOL_CALLS = int(os.environ.get("VERIFY_MIN_TOOL_CALLS", "4"))
 EXPLORE_MAX_TURNS = int(os.environ.get("EXPLORE_MAX_TURNS", "4"))
 
-EFFORT_SOLVE = _resolve_effort(os.environ.get("EFFORT_SOLVE", "auto"))
-EFFORT_VERIFY = _resolve_effort(os.environ.get("EFFORT_VERIFY", "auto"))
+EFFORT_SOLVE = _resolve_effort(os.environ.get("EFFORT_SOLVE", "high"))
+EFFORT_VERIFY = _resolve_effort(os.environ.get("EFFORT_VERIFY", "high"))
 EFFORT_EXPLORE = (
     _resolve_effort(os.environ.get("EFFORT_EXPLORE", "medium"))
     if ENABLE_ADAPTIVE_EFFORT
     else EFFORT_SOLVE
 )
 
-COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS", "180000"))
-TOOL_RESULT_CHARS = 30_000
+COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS", "120000"))
+TOOL_RESULT_CHARS = 18_000
 DIRECT_MCP_CHARS = 40_000
 MAX_TOOLS = 128
-KEEP_RECENT_RESULTS = 12
+KEEP_RECENT_RESULTS = 8
 FINISH_MARGIN_SEC = 180
 CHECK_SHARE = 0.20
 MIN_VERIFY_SEC = 180
@@ -110,6 +113,13 @@ RETRY_WAITS = (5, 15, 30, 60, 90, 120, 120, 120)
 MIN_OUTPUT = 1024
 UNREAD_KEEP = 600
 CONTEXT_MARGIN = 1024
+MAX_PREMATURE_NUDGES = 5
+EARLY_BUILD_NUDGE_CALLS = 28
+PREMATURE_HINT_RE = re.compile(
+    r"^\s*(?:i need to|let me|now i(?:'ll| will)|next,? i(?:'ll| will)|"
+    r"i(?:'ll| will) now|first,? i|looking at|checking|searching|reading)\b",
+    re.I,
+)
 
 CONTEXT_FULL = re.compile(
     r"context.?(length|window|size|limit)|maximum context|too many"
@@ -296,6 +306,26 @@ LEDGER_TOOL_SPEC = tool_spec(
     value={"type": "string", "description": "Primary numeric/text value."},
     source={"type": "string", "description": "Source file/page/clause citation."},
     details={"type": "string", "description": "Extra evidence, facts, or notes."},
+)
+
+FINISH_TOOL_SPEC = tool_spec(
+    "finish_task",
+    "Call ONLY when all requested engineering deliverables have been created"
+    " at their exact paths and verified. The harness verifies listed file"
+    " paths exist and are non-empty before accepting completion.",
+    ["summary"],
+    summary={
+        "type": "string",
+        "description": (
+            "Final engineering summary listing exact deliverable paths, key"
+            " verified numbers with units/code citations, and MCP actions."
+        ),
+    },
+    deliverables={
+        "type": "array",
+        "items": {"type": "string"},
+        "description": "Exact container file paths of deliverables created.",
+    },
 )
 
 MCP_DISCOVERY_TOOLS = [
@@ -778,12 +808,20 @@ class SharedRuntime:
           )
       )
 
-  def build_tools(self, read_only: bool = False) -> list[dict[str, Any]]:
-    tools = [t for t in CORE_TOOLS if not read_only or t["function"]["name"] not in WRITE_TOOL_NAMES]
+  def build_tools(
+      self, read_only: bool = False, include_finish: bool = False
+  ) -> list[dict[str, Any]]:
+    tools = [
+        t
+        for t in CORE_TOOLS
+        if not read_only or t["function"]["name"] not in WRITE_TOOL_NAMES
+    ]
     if ENABLE_ENG_TOOLS:
       tools += list(ENG_TOOL_SPECS)
     if ENABLE_LEDGER and not read_only:
       tools.append(LEDGER_TOOL_SPEC)
+    if include_finish and not read_only:
+      tools.append(FINISH_TOOL_SPEC)
     if self.mcp_direct_tools:
       tools += list(self.mcp_direct_tools)
     elif self.mcp_catalog_mode:
@@ -870,6 +908,27 @@ class SharedRuntime:
         )
       if name == "ledger_update" and ENABLE_LEDGER:
         return clip(self.ledger.update(args))
+      if name == "finish_task":
+        paths = args.get("deliverables") or []
+        if isinstance(paths, str):
+          paths = [paths]
+        missing: list[str] = []
+        for raw_p in paths:
+          p = self.resolve_path(str(raw_p).strip())
+          if not p:
+            continue
+          chk = await self.session.exec(
+              f"test -s {json.dumps(p)} && echo OK || echo MISSING", 30
+          )
+          if "OK" not in (chk.get("output") or ""):
+            missing.append(p)
+        if missing:
+          return (
+              "error: finish_task REJECTED — these declared deliverables are"
+              f" missing or empty: {', '.join(missing)}. Create and verify"
+              " them before calling finish_task again."
+          )
+        return "ACCEPTED: deliverables verified on disk."
       if name == "bash":
         cap = int(self.session.limits.get("exec_timeout_sec") or 600)
         left = self.session.time_left()
@@ -949,12 +1008,16 @@ class RoleAgent:
       initial_effort: str | None = None,
       target_effort: str | None = None,
       update_final: bool = False,
+      include_finish: bool = False,
+      require_finish_guard: bool = False,
   ):
     self.rt = runtime
     self.session = runtime.session
     self.phase = phase
     self.read_only = read_only
-    self.tools = runtime.build_tools(read_only=read_only)
+    self.tools = runtime.build_tools(
+        read_only=read_only, include_finish=include_finish
+    )
     self.messages: list[dict[str, Any]] = [
         {"role": "system", "content": system_prompt}
     ]
@@ -968,9 +1031,12 @@ class RoleAgent:
     self.target_effort = target_effort
     self.responses = MODEL.lower().startswith(RESPONSES_MODELS)
     self.update_final = update_final
+    self.require_finish_guard = require_finish_guard
     self.guard = LoopGuard()
     self.tool_call_count = 0
     self.turn_count = 0
+    self.write_events = 0
+    self.early_build_nudged = False
 
   def _effort_kwargs(self) -> dict[str, Any]:
     if not self.effort_supported or not self.current_effort:
@@ -988,10 +1054,65 @@ class RoleAgent:
     if mutating or self.turn_count >= EXPLORE_MAX_TURNS:
       self.current_effort = self.target_effort
 
-  async def run_prompt(self, user_content: str, reserve_sec: float) -> str:
+  def _downshift_effort(self) -> bool:
+    ladder = {"max": "high", "high": "medium"}
+    nxt = ladder.get(self.current_effort or "")
+    if not nxt:
+      return False
+    self.current_effort = nxt
+    self.target_effort = nxt
+    return True
+
+  def _track_writes(self, name: str, args: dict[str, Any]) -> None:
+    if name in ("write_file", "edit_file", "mcp_call") or name in self.rt.mcp:
+      self.write_events += 1
+    elif name == "bash":
+      cmd = str(args.get("command") or "")
+      if re.search(
+          r"(?:>|>>|\btee\b|\bzip\b|\.save\(|\.write|to_excel|to_csv|open\([^)]*['\"][wa])",
+          cmd,
+      ):
+        self.write_events += 1
+
+  def _log_heartbeat(self, reply: Reply, called_names: list[str]) -> None:
+    u = reply.usage
+    p_tok = getattr(u, "prompt_tokens", 0) or 0 if u else self.prompt_tokens
+    c_tok = getattr(u, "completion_tokens", 0) or 0 if u else 0
+    cached = (
+        getattr(getattr(u, "prompt_tokens_details", None), "cached_tokens", 0)
+        or 0
+        if u
+        else 0
+    )
+    print(
+        f"[turn={self.turn_count} phase={self.phase} effort={self.current_effort}"
+        f" in={p_tok} cached={cached} out={c_tok} finish={reply.finish}"
+        f" writes={self.write_events} tools={','.join(called_names[:5]) or 'none'}]",
+        file=sys.stderr,
+        flush=True,
+    )
+
+  async def _maybe_compact(self, reserve_sec: float) -> None:
+    est = self.estimate_prompt_tokens()
+    if max(self.prompt_tokens, est) > self.compact_at():
+      await self.compact(reserve_sec=reserve_sec)
+
+  async def run_prompt(
+      self,
+      user_content: str,
+      reserve_sec: float,
+      max_turns: int | None = None,
+  ) -> str:
+    await self._maybe_compact(reserve_sec)
     self.messages.append({"role": "user", "content": user_content})
-    nudges, head = 0, ""
+    nudges, premature_nudges, head = 0, 0, ""
+    stage_turns = 0
     while True:
+      if max_turns is not None and stage_turns >= max_turns:
+        return await self.finish(
+            f"Reached the {max_turns}-turn budget for {self.phase}.",
+            reserve_sec,
+        )
       left = self.session.time_left()
       if left is not None and left < reserve_sec:
         return await self.finish("Time budget for this stage is almost up.", reserve_sec)
@@ -1001,11 +1122,14 @@ class RoleAgent:
         return await self.finish("Time budget for this stage is almost up.", reserve_sec)
 
       self.turn_count += 1
+      stage_turns += 1
       arguments = [parse_arguments(call) for call in reply.calls.values()]
+      called_names = [call["name"] for call in reply.calls.values()]
+      self._log_heartbeat(reply, called_names)
       if reply.text or reply.calls:
         self.messages.append(reply.message())
       text = visible(head + reply.text)
-      if self.update_final and text:
+      if self.update_final and text and not PREMATURE_HINT_RE.search(text):
         self.session.final_message = text
 
       if not reply.calls:
@@ -1019,24 +1143,67 @@ class RoleAgent:
                   " deliverables to files via write_file."
               ),
           })
+          await self._maybe_compact(reserve_sec)
           continue
-        if visible(reply.text) or nudges >= 2:
+        if visible(reply.text):
+          is_premature = (
+              self.require_finish_guard
+              and premature_nudges < MAX_PREMATURE_NUDGES
+              and (
+                  PREMATURE_HINT_RE.search(text)
+                  or len(text) < 350
+                  or self.write_events == 0
+              )
+          )
+          if is_premature:
+            premature_nudges += 1
+            await self.session.log(
+                f"premature-stop-guard[{self.phase}]: blocked early exit"
+                f" #{premature_nudges} (writes={self.write_events},"
+                f" text={text[:120]!r})"
+            )
+            self.messages.append({
+                "role": "user",
+                "content": (
+                    "[PREMATURE STOP GUARD] You paused with a status/planning"
+                    " message instead of calling tools or finishing"
+                    " deliverables. Continue executing immediately using your"
+                    " tools. Do NOT stop until every required deliverable"
+                    " exists on disk and is verified, then call finish_task."
+                ),
+            })
+            await self._maybe_compact(reserve_sec)
+            continue
+          return text or (self.session.final_message if self.update_final else "")
+        if nudges >= 3:
           return text or (self.session.final_message if self.update_final else "")
         nudges += 1
+        extra_hint = ""
+        if reply.finish == "length" and self._downshift_effort():
+          await self.session.log(
+              f"effort[{self.phase}]: downshifted to {self.current_effort}"
+              " after empty length-truncated turn"
+          )
+          extra_hint = (
+              " Your previous turn exhausted its output limit during internal"
+              " reasoning. Keep reasoning concise and emit a direct tool call."
+          )
         self.messages.append({
             "role": "user",
             "content": (
-                "Continue the task; when finished, provide your complete"
-                " answer without calling tools."
+                "Continue the task with your next concrete tool call."
+                + extra_hint
             ),
         })
+        await self._maybe_compact(reserve_sec)
         continue
 
       nudges, head = 0, ""
-      called_names: list[str] = []
+      finish_accepted_summary: str | None = None
       for call, args in zip(reply.calls.values(), arguments):
-        called_names.append(call["name"])
         self.tool_call_count += 1
+        if isinstance(args, dict):
+          self._track_writes(call["name"], args)
         result = (
             await self.rt.execute_tool(
                 call["name"], args, self.read_only, reserve_sec
@@ -1044,6 +1211,12 @@ class RoleAgent:
             if isinstance(args, dict)
             else args
         )
+        if call["name"] == "finish_task" and result.startswith("ACCEPTED:"):
+          finish_accepted_summary = (
+              str(args.get("summary") or "").strip()
+              if isinstance(args, dict)
+              else ""
+          )
         if reply.finish == "length" and isinstance(args, str):
           result += (
               f" Your reply hit the {self.max_output}-token output limit; write"
@@ -1056,13 +1229,35 @@ class RoleAgent:
         self.messages.append(
             {"role": "tool", "tool_call_id": call["id"], "content": result}
         )
+      if finish_accepted_summary is not None:
+        final_txt = (
+            finish_accepted_summary
+            or text
+            or (self.session.final_message if self.update_final else "")
+        )
+        if self.update_final and final_txt:
+          self.session.final_message = final_txt
+        return final_txt
+      if (
+          not self.read_only
+          and not self.early_build_nudged
+          and self.require_finish_guard
+          and self.write_events == 0
+          and self.tool_call_count >= EARLY_BUILD_NUDGE_CALLS
+      ):
+        self.early_build_nudged = True
+        self.messages[-1]["content"] += (
+            "\n\n[MILESTONE] You have completed extensive inspection without"
+            " writing deliverables yet. Start coding your reproducible solver"
+            " and generating draft deliverables now so you have time to verify"
+            " and refine them."
+        )
       self._maybe_promote_effort(called_names)
       left = self.session.time_left()
       if left is not None:
         step_left = max(0, int((left - reserve_sec) // 60))
         self.messages[-1]["content"] += f"\n[{step_left} minutes left in stage]"
-      if self.prompt_tokens > self.compact_at():
-        await self.compact(reserve_sec=reserve_sec)
+      await self._maybe_compact(reserve_sec)
 
   async def finish(self, why: str, reserve_sec: float) -> str:
     self.messages.append({
@@ -1520,6 +1715,8 @@ async def solve(session: taskbridge.Session) -> str:
       initial_effort=EFFORT_EXPLORE if not is_trivial else EFFORT_SOLVE,
       target_effort=EFFORT_SOLVE,
       update_final=True,
+      include_finish=ENABLE_PREMATURE_STOP_GUARD and not is_trivial,
+      require_finish_guard=ENABLE_PREMATURE_STOP_GUARD and not is_trivial,
   )
 
   summary = await worker.run_prompt(session.instruction, reserve_sec=worker_reserve)
@@ -1549,6 +1746,8 @@ async def solve(session: taskbridge.Session) -> str:
           initial_effort=EFFORT_VERIFY,
           target_effort=EFFORT_VERIFY,
           update_final=False,
+          include_finish=False,
+          require_finish_guard=False,
       )
       ledger_block = rt.ledger.render_compact() if ENABLE_LEDGER else ""
       audit_prompt = (
@@ -1561,7 +1760,11 @@ async def solve(session: taskbridge.Session) -> str:
           if left is None
           else max(finish_margin, left * 0.45)
       )
-      verdict = await auditor.run_prompt(audit_prompt, reserve_sec=audit_reserve)
+      verdict = await auditor.run_prompt(
+          audit_prompt,
+          reserve_sec=audit_reserve,
+          max_turns=MAX_AUDITOR_TURNS,
+      )
       cleaned = verdict.strip("*_` .!\r\n\t").upper()
       rt.metrics["verdicts"].append(cleaned[:200])
       await session.log(f"auditor[{r_idx}] verdict: {verdict[:1000]}")
@@ -1575,8 +1778,8 @@ async def solve(session: taskbridge.Session) -> str:
           f" (Audit Round {r_idx}) and flagged these specific defects:\n\n"
           f"{verdict}\n\n"
           "Fix every `[CRITICAL]` and `[MAJOR]` issue, verify each fix with"
-          " code/tools, update the ledger if used, and reply with your updated"
-          " complete final summary."
+          " code/tools, update the ledger if used, and call finish_task with"
+          " your updated summary."
       )
       worker.phase = f"repair_{r_idx}"
       worker.current_effort = EFFORT_SOLVE
