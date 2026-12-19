@@ -309,27 +309,36 @@ class DocumentInspector:
     full, data = await self._fetch(path, refresh=refresh)
     ext = posixpath.splitext(full)[1].lower()
     mode = (mode or "summary").strip().lower()
-    if ext == ".pdf":
-      return await asyncio.to_thread(
-          self._inspect_pdf, full, data, mode, query, pages
-      )
-    if ext in (".xlsx", ".xlsm"):
-      return await asyncio.to_thread(
-          self._inspect_xlsx, full, data, mode, query, sheet
-      )
-    if ext == ".docx":
-      return await asyncio.to_thread(self._inspect_docx, full, data, mode, query)
-    if ext == ".dxf":
-      return await asyncio.to_thread(self._inspect_dxf, full, data, mode, query)
-    if ext == ".ifc":
-      return await asyncio.to_thread(self._inspect_ifc, full, data, mode, query)
-    if ext == ".zip":
-      return await asyncio.to_thread(self._inspect_zip, full, data, query)
-    if ext in (".csv", ".tsv"):
-      return await asyncio.to_thread(
-          self._inspect_csv, full, data, ext == ".tsv", mode, query
-      )
-    return await asyncio.to_thread(self._inspect_text, full, data, mode, query)
+    try:
+      if ext == ".pdf":
+        return await asyncio.to_thread(
+            self._inspect_pdf, full, data, mode, query, pages
+        )
+      if ext in (".xlsx", ".xlsm"):
+        return await asyncio.to_thread(
+            self._inspect_xlsx, full, data, mode, query, sheet
+        )
+      if ext == ".docx":
+        return await asyncio.to_thread(
+            self._inspect_docx, full, data, mode, query
+        )
+      if ext == ".dxf":
+        return await asyncio.to_thread(
+            self._inspect_dxf, full, data, mode, query
+        )
+      if ext == ".ifc":
+        return await asyncio.to_thread(
+            self._inspect_ifc, full, data, mode, query
+        )
+      if ext == ".zip":
+        return await asyncio.to_thread(self._inspect_zip, full, data, query)
+      if ext in (".csv", ".tsv"):
+        return await asyncio.to_thread(
+            self._inspect_csv, full, data, ext == ".tsv", mode, query
+        )
+      return await asyncio.to_thread(self._inspect_text, full, data, mode, query)
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      return f"error: could not inspect {path} ({type(exc).__name__}: {exc})"
 
   def _inspect_pdf(
       self, path: str, data: bytes, mode: str, query: str, pages: str

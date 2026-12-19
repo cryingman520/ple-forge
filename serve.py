@@ -878,6 +878,9 @@ class SharedRuntime:
             str(args["command"]),
             taskbridge.positive_int(args.get("timeout_sec"), 120, cap),
         )
+        if not read_only:
+          # A shell script may create/update files; prevent stale cache reads.
+          self.inspector._cache.clear()  # pylint: disable=protected-access
         note = " (timed out)" if result.get("timed_out") else ""
         return clip(
             f"exit code {result['exit_code']}{note}\n"
