@@ -13,8 +13,10 @@ An open-source (Apache 2.0) autonomous agent harness built for **Google - Agent 
 3. **Independent Read-Only Principal Engineer Auditor (`ENABLE_VERIFIER`)**
    - Fresh-context peer review targeting PLE's `s = 0.4 p + 0.6 G O'` scoring structure: checks deliverable contracts, hard constraint zero-violation gate (`G = 1`), independent numerical spot-checks, cross-document consistency, and MCP app state updates.
    - Automatically bypassed on trivial smoke/MCP check tasks.
-4. **Pareto Cost & Stability Controls (`ENABLE_ADAPTIVE_EFFORT`, `ENABLE_GUARDRAILS`)**
-   - Phase-aware reasoning effort (`explore` -> `solve` -> `verify`), automatic Claude prompt-caching breakpoints, Gemini thought-signature preservation, and repeated-failure loop diagnostics.
+4. **Pareto Cost & Stability Controls (`ENABLE_CACHE_SAFE_COMPACT`, `ENABLE_PREMATURE_STOP_GUARD`, `ENABLE_ADAPTIVE_EFFORT`, `ENABLE_GUARDRAILS`)**
+   - **Cache-Safe Atomic Compaction**: Anchors context tracking to real API `prompt_tokens` (ignoring thinking/signature bloat) and performs single atomic ledger-preserving compaction instead of incremental per-turn in-place trimming that invalidates prompt caches.
+   - **Premature-Stop Guard & Completion Contract**: Blocks mid-task narration exits and verifies declared deliverables exist on disk via `finish_task` before handing off to peer review.
+   - Phase-aware reasoning effort (`explore` -> `solve` -> `verify`), automatic Claude prompt-caching breakpoints, Gemini thought-signature preservation, turn/time pacing checkpoints, and repeated-failure loop diagnostics.
 
 ## Ablation Toggles (`submission.yaml` -> `env:`)
 
@@ -24,8 +26,12 @@ An open-source (Apache 2.0) autonomous agent harness built for **Google - Agent 
 | `ENABLE_LEDGER` | `"1"` | Enable structured Engineering Ledger |
 | `ENABLE_VERIFIER` | `"1"` | Enable fresh-context Auditor + repair loop |
 | `MAX_VERIFY_ROUNDS` | `"2"` | Max audit/repair iterations |
+| `MAX_AUDITOR_TURNS` | `"14"` | Turn budget cap for fast-fail read-only Auditor |
 | `ENABLE_GUARDRAILS` | `"1"` | Enable stuck-loop & consecutive failure diagnostics |
-| `ENABLE_ADAPTIVE_EFFORT` | `"1"` | Lower effort during initial file discovery, high/max during solve & audit |
+| `ENABLE_PREMATURE_STOP_GUARD` | `"1"` | Block narration-only exits & require disk-verified `finish_task` |
+| `ENABLE_CACHE_SAFE_COMPACT` | `"1"` | API-anchored token tracking + atomic compaction (prevents KV cache thrashing) |
+| `ENABLE_ADAPTIVE_EFFORT` | `"1"` | Lower effort during initial file discovery, high during solve & audit |
+| `COMPACT_AT_TOKENS` | `"140000"` | Real prompt-token threshold before atomic compaction (auto-capped for 128k models) |
 
 ## Quick Local Commands
 

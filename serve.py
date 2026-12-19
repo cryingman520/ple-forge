@@ -87,11 +87,14 @@ ENABLE_VERIFIER = _env_bool("ENABLE_VERIFIER", True)
 ENABLE_GUARDRAILS = _env_bool("ENABLE_GUARDRAILS", True)
 ENABLE_PREMATURE_STOP_GUARD = _env_bool("ENABLE_PREMATURE_STOP_GUARD", True)
 ENABLE_ADAPTIVE_EFFORT = _env_bool("ENABLE_ADAPTIVE_EFFORT", True)
+ENABLE_CACHE_SAFE_COMPACT = _env_bool("ENABLE_CACHE_SAFE_COMPACT", True)
 
 MAX_VERIFY_ROUNDS = int(os.environ.get("MAX_VERIFY_ROUNDS", "2"))
 MAX_AUDITOR_TURNS = int(os.environ.get("MAX_AUDITOR_TURNS", "14"))
 VERIFY_MIN_TOOL_CALLS = int(os.environ.get("VERIFY_MIN_TOOL_CALLS", "4"))
 EXPLORE_MAX_TURNS = int(os.environ.get("EXPLORE_MAX_TURNS", "4"))
+PACING_TURN_1 = int(os.environ.get("PACING_TURN_1", "50"))
+PACING_TURN_2 = int(os.environ.get("PACING_TURN_2", "90"))
 
 EFFORT_SOLVE = _resolve_effort(os.environ.get("EFFORT_SOLVE", "high"))
 EFFORT_VERIFY = _resolve_effort(os.environ.get("EFFORT_VERIFY", "high"))
@@ -101,7 +104,15 @@ EFFORT_EXPLORE = (
     else EFFORT_SOLVE
 )
 
-COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS", "120000"))
+COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS", "140000"))
+ESTIMATE_SKIP_KEYS = frozenset({
+    "output_items",
+    "thinking_blocks",
+    "reasoning_content",
+    "reasoning",
+    "provider_specific_fields",
+})
+COMPACT_128K_MODELS = ("gpt-oss", "llama-4")
 TOOL_RESULT_CHARS = 18_000
 DIRECT_MCP_CHARS = 40_000
 MAX_TOOLS = 128
@@ -742,6 +753,7 @@ class SharedRuntime:
         "phases": {},
         "tool_calls": collections.Counter(),
         "verify_rounds": 0,
+        "compactions": 0,
         "verdicts": [],
     }
 
@@ -1022,6 +1034,7 @@ class RoleAgent:
         {"role": "system", "content": system_prompt}
     ]
     self.prompt_tokens = 0
+    self._last_measured_len = 0
     self.output_ceiling = int(os.environ.get("MAX_OUTPUT_TOKENS", "32000"))
     self.context_window: int | None = None
     self.max_output = self.output_ceiling
@@ -1037,6 +1050,8 @@ class RoleAgent:
     self.turn_count = 0
     self.write_events = 0
     self.early_build_nudged = False
+    self.pacing_stage = 0
+    self.initial_stage_left: float | None = None
 
   def _effort_kwargs(self) -> dict[str, Any]:
     if not self.effort_supported or not self.current_effort:
@@ -1092,9 +1107,24 @@ class RoleAgent:
         flush=True,
     )
 
+  def current_prompt_tokens(self) -> int:
+    if (
+        self.prompt_tokens > 0
+        and 0 < self._last_measured_len <= len(self.messages)
+    ):
+      delta = self._estimate_messages_tokens(
+          self.messages[self._last_measured_len :]
+      )
+      return self.prompt_tokens + delta
+    return self.estimate_prompt_tokens()
+
   async def _maybe_compact(self, reserve_sec: float) -> None:
-    est = self.estimate_prompt_tokens()
-    if max(self.prompt_tokens, est) > self.compact_at():
+    cur = (
+        self.current_prompt_tokens()
+        if ENABLE_CACHE_SAFE_COMPACT
+        else max(self.prompt_tokens, self.estimate_prompt_tokens())
+    )
+    if cur > self.compact_at():
       await self.compact(reserve_sec=reserve_sec)
 
   async def run_prompt(
@@ -1105,6 +1135,10 @@ class RoleAgent:
   ) -> str:
     await self._maybe_compact(reserve_sec)
     self.messages.append({"role": "user", "content": user_content})
+    if self.initial_stage_left is None:
+      left0 = self.session.time_left()
+      if left0 is not None:
+        self.initial_stage_left = max(1.0, left0 - reserve_sec)
     nudges, premature_nudges, head = 0, 0, ""
     stage_turns = 0
     while True:
@@ -1254,6 +1288,37 @@ class RoleAgent:
         )
       self._maybe_promote_effort(called_names)
       left = self.session.time_left()
+      if (
+          not self.read_only
+          and self.require_finish_guard
+          and self.pacing_stage < 2
+      ):
+        stage_frac = (
+            max(0.0, (left - reserve_sec) / self.initial_stage_left)
+            if left is not None and self.initial_stage_left
+            else 1.0
+        )
+        if self.pacing_stage < 1 and (
+            self.turn_count >= PACING_TURN_1 or stage_frac <= 0.55
+        ):
+          self.pacing_stage = 1
+          self.messages[-1]["content"] += (
+              f"\n\n[PACING CHECKPOINT 1 — turn {self.turn_count}] Transition"
+              " from exploratory analysis to assembling the actual requested"
+              " deliverable files at their exact paths. Save key verified"
+              " parameters and code limits via ledger_update so they are never"
+              " re-read or lost."
+          )
+        elif self.pacing_stage < 2 and (
+            self.turn_count >= PACING_TURN_2 or stage_frac <= 0.25
+        ):
+          self.pacing_stage = 2
+          self.messages[-1]["content"] += (
+              f"\n\n[PACING CHECKPOINT 2 — turn {self.turn_count}] Finalize"
+              " your consolidated solver, generate and audit every requested"
+              " deliverable (e.g. inspect_document mode='audit' for ZIP/XLSX),"
+              " and call finish_task while leaving room for peer review."
+          )
       if left is not None:
         step_left = max(0, int((left - reserve_sec) // 60))
         self.messages[-1]["content"] += f"\n[{step_left} minutes left in stage]"
@@ -1418,22 +1483,40 @@ class RoleAgent:
     )
 
   def compact_at(self) -> int:
+    default_cap = COMPACT_AT_TOKENS
+    if (
+        not self.context_window
+        and any(m in MODEL.lower() for m in COMPACT_128K_MODELS)
+    ):
+      default_cap = min(default_cap, 92_000)
     if not self.context_window:
-      return COMPACT_AT_TOKENS
+      return default_cap
     room = min(self.output_ceiling, self.context_window // 2)
     return max(
         self.context_window // 4,
-        min(COMPACT_AT_TOKENS, self.context_window - room - CONTEXT_MARGIN),
+        min(default_cap, self.context_window - room - CONTEXT_MARGIN),
     )
 
-  def estimate_prompt_tokens(self) -> int:
+  @staticmethod
+  def _estimate_messages_tokens(messages: list[dict[str, Any]]) -> int:
+    skip = (
+        ESTIMATE_SKIP_KEYS if ENABLE_CACHE_SAFE_COMPACT else {"output_items"}
+    )
     return (
         sum(
-            len(json.dumps({k: v for k, v in m.items() if k != "output_items"}))
-            for m in self.messages
+            len(
+                json.dumps(
+                    {k: v for k, v in m.items() if k not in skip},
+                    ensure_ascii=False,
+                )
+            )
+            for m in messages
         )
         // 4
     )
+
+  def estimate_prompt_tokens(self) -> int:
+    return self._estimate_messages_tokens(self.messages)
 
   async def stream(
       self,
@@ -1560,8 +1643,10 @@ class RoleAgent:
   async def record(self, reply: Reply) -> None:
     if reply.usage is None:
       self.prompt_tokens = self.estimate_prompt_tokens()
+      self._last_measured_len = len(self.messages)
       return
     self.prompt_tokens = reply.usage.prompt_tokens or 0
+    self._last_measured_len = len(self.messages)
     await self.report(reply)
 
   async def report(self, reply: Reply) -> None:
@@ -1586,18 +1671,19 @@ class RoleAgent:
     )
     return [m for m in self.messages[last:] if m["role"] == "tool"]
 
-  async def compact(
-      self, force: bool = False, reserve_sec: float = FINISH_MARGIN_SEC
-  ) -> bool:
+  def _trim_old_tool_results(
+      self, force: bool, target_tokens: int | None = None
+  ) -> list[int]:
     unread = {id(m) for m in self.unread()}
     results = [
         (n, m) for n, m in enumerate(self.messages) if m["role"] == "tool"
     ]
-    cuts, size = [], max(
+    cuts: list[int] = []
+    size = max(
         self.estimate_prompt_tokens(), self.prompt_tokens if force else 0
     )
     for n, m in results if force else results[:-KEEP_RECENT_RESULTS]:
-      if force and self.context_window and size <= self.compact_at():
+      if force and target_tokens is not None and size <= target_tokens:
         break
       if len(m["content"]) > 600 and id(m) not in unread:
         size -= (len(m["content"]) - 400) // 4
@@ -1606,21 +1692,15 @@ class RoleAgent:
             + "\n[... trimmed to save context; re-run tool if needed ...]"
         )
         cuts.append(n)
-    if cuts:
-      await self.session.log(f"context[{self.phase}]: trimmed {len(cuts)} old tool results")
-      self.prompt_tokens = self.estimate_prompt_tokens()
-      if (
-          not force
-          or not self.context_window
-          or self.prompt_tokens <= self.compact_at()
-      ):
-        return True
+    return cuts
 
+  async def _atomic_summarize(self, reserve_sec: float) -> bool:
     cut = len(self.messages) - 6
     while cut > 3 and self.messages[cut]["role"] == "tool":
       cut -= 1
     if cut < 10:
-      return bool(cuts)
+      return False
+    before_tok = self.current_prompt_tokens()
     try:
       notes = await self.stream(
           self.messages[:cut]
@@ -1629,12 +1709,14 @@ class RoleAgent:
           reserve_sec,
       )
     except (openai.APIError, StreamCut, asyncio.TimeoutError) as exc:
-      await self.session.log(f"context[{self.phase}]: notes failed ({str(exc)[:180]})")
-      return bool(cuts)
+      await self.session.log(
+          f"context[{self.phase}]: notes failed ({str(exc)[:180]})"
+      )
+      return False
     await self.report(notes)
     text = visible(notes.text)
     if notes.finish is None or not text:
-      return bool(cuts)
+      return False
     if notes.finish == "length":
       text += "\n[notes truncated at output limit]"
     ledger_snapshot = (
@@ -1648,11 +1730,64 @@ class RoleAgent:
         + [{"role": "user", "content": handoff}]
         + self.messages[cut:]
     )
-    await self.session.log(
-        f"context[{self.phase}]: compacted {cut - 2} messages (ledger={'yes' if ledger_snapshot else 'no'})"
+    self.rt.metrics["compactions"] += 1
+    self.prompt_tokens = 0
+    self._last_measured_len = 0
+    after_est = self.estimate_prompt_tokens()
+    msg = (
+        f"context[{self.phase}]: atomic compacted {cut - 2} messages"
+        f" (before~{before_tok}, after_est~{after_est},"
+        f" ledger={'yes' if ledger_snapshot else 'no'})"
     )
-    self.prompt_tokens = self.estimate_prompt_tokens()
+    print(f"[{msg}]", file=sys.stderr, flush=True)
+    await self.session.log(msg)
     return True
+
+  async def compact(
+      self, force: bool = False, reserve_sec: float = FINISH_MARGIN_SEC
+  ) -> bool:
+    # Cache-safe atomic compaction (v0.3): for proactive compaction, NEVER
+    # nibble-trim earlier tool outputs in-place turn after turn (which busts
+    # KV prompt caches every turn). Instead perform ONE atomic summarization
+    # pass so the prefix stays immutable for the next 40-60 turns.
+    if ENABLE_CACHE_SAFE_COMPACT and not force:
+      if await self._atomic_summarize(reserve_sec):
+        return True
+      # Fallback only when message history is too short to summarize or
+      # summarization failed: batch-trim all eligible old tool outputs at once.
+      cuts = self._trim_old_tool_results(force=False)
+      if cuts:
+        self.prompt_tokens = 0
+        self._last_measured_len = 0
+        msg = (
+            f"context[{self.phase}]: fallback batch-trimmed {len(cuts)} old"
+            " tool results"
+        )
+        print(f"[{msg}]", file=sys.stderr, flush=True)
+        await self.session.log(msg)
+        return True
+      return False
+
+    # Force mode (HTTP 400 overflow recovery) or legacy ablation mode:
+    target = int(self.compact_at() * 0.70) if self.context_window else None
+    cuts = self._trim_old_tool_results(force=force, target_tokens=target)
+    if cuts:
+      self.prompt_tokens = 0
+      self._last_measured_len = 0
+      await self.session.log(
+          f"context[{self.phase}]: trimmed {len(cuts)} old tool results"
+      )
+      est = self.estimate_prompt_tokens()
+      if (
+          not force
+          or not self.context_window
+          or est <= self.compact_at()
+      ):
+        return True
+
+    if await self._atomic_summarize(reserve_sec):
+      return True
+    return bool(cuts)
 
   def cut_unread(self) -> bool:
     unread = [m for m in self.unread() if len(m["content"]) > 2 * UNREAD_KEEP]
@@ -1669,7 +1804,8 @@ class RoleAgent:
       size = len(m["content"])
       keep = size // 2 if share is None or share >= size - 100 else share
       m["content"] = clip(m["content"], max(UNREAD_KEEP, keep))
-    self.prompt_tokens = self.estimate_prompt_tokens()
+    self.prompt_tokens = 0
+    self._last_measured_len = 0
     return True
 
 
@@ -1679,7 +1815,8 @@ async def solve(session: taskbridge.Session) -> str:
       f"ple-forge: workdir={session.workdir} model={MODEL}"
       f" mcp={len(session.mcp_servers)} eng_tools={ENABLE_ENG_TOOLS}"
       f" ledger={ENABLE_LEDGER} verifier={ENABLE_VERIFIER}"
-      f" adaptive_effort={ENABLE_ADAPTIVE_EFFORT}",
+      f" adaptive_effort={ENABLE_ADAPTIVE_EFFORT}"
+      f" cache_safe_compact={ENABLE_CACHE_SAFE_COMPACT}",
       file=sys.stderr,
       flush=True,
   )
@@ -1793,6 +1930,7 @@ async def solve(session: taskbridge.Session) -> str:
       "elapsed_sec": elapsed,
       "model": MODEL,
       "verify_rounds": rt.metrics["verify_rounds"],
+      "compactions": rt.metrics["compactions"],
       "phases": rt.metrics["phases"],
       "tool_calls": dict(rt.metrics["tool_calls"]),
   }

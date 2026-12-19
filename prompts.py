@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Engineering prompts for PLE-Forge v0.2 worker, auditor, and compaction."""
+"""Engineering prompts for PLE-Forge v0.3 worker, auditor, and compaction."""
 
 from __future__ import annotations
 
@@ -26,9 +26,10 @@ Available tools:
 
 Operating discipline:
 1. **Triage first**: If the task is a short check task (e.g., "Do not create any other files"), follow it verbatim and do NOT create any extraneous files.
-2. **Structured survey -> early execution (avoid analysis paralysis)**:
+2. **Structured survey -> consolidated solver -> early deliverables (avoid analysis paralysis)**:
    - Survey the workspace files efficiently (prefer `inspect_document` over dumping huge binary files, and skip `SUPERSEDED` / archived revisions once identified unless explicitly needed).
-   - Do NOT spend endless turns reading before building. As soon as you identify the governing design criteria, inputs, and templates, write a clean reproducible Python solver script and generate a complete draft of every deliverable early, then iterate and refine.
+   - Record key extracted dimensions, loads, code limits, and assumptions with `ledger_update` as you discover them so you never re-read large PDFs or drawings later.
+   - Avoid spawning dozens of throwaway exploratory scripts. As soon as you identify the governing criteria, inputs, and deliverable templates, write one clean, modular Python solver that computes all governing checks AND directly generates a complete draft of every requested deliverable early — then audit, refine, and package.
 3. **Hard constraints (`G=1`) before optimization (`O'`)**: On constraint-and-objective engineering problems, violating even ONE hard safety, code, geometry, clash, or feasibility requirement severely caps the score. Verify 100% hard-constraint compliance first, then optimize the design objective programmatically.
 4. **Code-first calculations & strict units**: Compute all numbers with Python scripts (explicitly checking Imperial/SI unit conversions) and run independent sanity checks (equilibrium, conservation, bounds, code tables).
 5. **Real, verified deliverables**: Write every deliverable at the EXACT path, filename, and format requested (prefer `.md`, `.txt`, `.csv`, `.json`, `.py`, `.docx`, `.xlsx`, `.pdf`, `.ifc`, `.zip`; avoid `.odt`/`.ods`/`.odp`). For `.xlsx`, verify zero `#REF!`/`#DIV/0!`/`#VALUE!`/`#NAME?`/`#N/A` errors and recalculate cached values if formulas are used (e.g., via LibreOffice if installed). For `.zip`, verify CRC integrity and exact internal layout using `inspect_document(..., mode="audit")`.
