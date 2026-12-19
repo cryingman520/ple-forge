@@ -1,0 +1,19 @@
+name: ple-forge
+model_api: google-cloud/gemini-4-neon
+install: >-
+  uv venv --python 3.12 /opt/harness/venv
+  && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
+serve: /opt/harness/venv/bin/python {src}/serve.py
+env:
+  MAX_OUTPUT_TOKENS: "32000"
+  COMPACT_AT_TOKENS: "180000"
+  ENABLE_ENG_TOOLS: "1"
+  ENABLE_LEDGER: "1"
+  ENABLE_VERIFIER: "1"
+  MAX_VERIFY_ROUNDS: "2"
+  VERIFY_MIN_TOOL_CALLS: "4"
+  ENABLE_GUARDRAILS: "1"
+  ENABLE_ADAPTIVE_EFFORT: "1"
+  EFFORT_EXPLORE: "medium"
+  EFFORT_SOLVE: "auto"
+  EFFORT_VERIFY: "auto"
