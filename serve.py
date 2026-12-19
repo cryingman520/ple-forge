@@ -57,6 +57,8 @@ RESPONSES_ONLY = re.compile(
     r"/v1/responses|not supported.{0,80} in /v1/chat/completions"
 )
 CACHE_MARK = "claude" in MODEL.lower()
+INCLUDE_TOOL_NAME = "claude" not in MODEL.lower()
+IS_GPT_OSS = "gpt-oss" in MODEL.lower()
 
 
 def _env_bool(name: str, default: bool = True) -> bool:
@@ -125,12 +127,14 @@ MIN_OUTPUT = 1024
 UNREAD_KEEP = 600
 CONTEXT_MARGIN = 1024
 MAX_PREMATURE_NUDGES = 5
+MAX_EMPTY_NUDGES = 6
 EARLY_BUILD_NUDGE_CALLS = 28
 PREMATURE_HINT_RE = re.compile(
     r"^\s*(?:i need to|let me|now i(?:'ll| will)|next,? i(?:'ll| will)|"
     r"i(?:'ll| will) now|first,? i|looking at|checking|searching|reading)\b",
     re.I,
 )
+HARMONY_LEAK_RE = re.compile(r"<\|(?:channel|message|start|end|constrain)\|>")
 
 CONTEXT_FULL = re.compile(
     r"context.?(length|window|size|limit)|maximum context|too many"
@@ -646,10 +650,11 @@ class Reply:
       return False
 
   def message(self) -> dict[str, Any]:
+    empty_content: Any = "" if (IS_GPT_OSS and self.calls) else None
     message: dict[str, Any] = {
         **self.extra,
         "role": "assistant",
-        "content": self.text or None,
+        "content": self.text or empty_content,
     }
     if self.calls:
       message["tool_calls"] = [
@@ -1070,7 +1075,11 @@ class RoleAgent:
       self.current_effort = self.target_effort
 
   def _downshift_effort(self) -> bool:
-    ladder = {"max": "high", "high": "medium"}
+    ladder = (
+        {"max": "high", "high": "medium", "medium": "low"}
+        if IS_GPT_OSS
+        else {"max": "high", "high": "medium"}
+    )
     nxt = ladder.get(self.current_effort or "")
     if not nxt:
       return False
@@ -1140,6 +1149,7 @@ class RoleAgent:
       if left0 is not None:
         self.initial_stage_left = max(1.0, left0 - reserve_sec)
     nudges, premature_nudges, head = 0, 0, ""
+    empty_nudge_active = False
     stage_turns = 0
     while True:
       if max_turns is not None and stage_turns >= max_turns:
@@ -1160,15 +1170,18 @@ class RoleAgent:
       arguments = [parse_arguments(call) for call in reply.calls.values()]
       called_names = [call["name"] for call in reply.calls.values()]
       self._log_heartbeat(reply, called_names)
-      if reply.text or reply.calls:
+      is_harmony_leak = bool(
+          not reply.calls and HARMONY_LEAK_RE.search(reply.text or "")
+      )
+      if (reply.text or reply.calls) and not is_harmony_leak:
         self.messages.append(reply.message())
-      text = visible(head + reply.text)
+      text = "" if is_harmony_leak else visible(head + reply.text)
       if self.update_final and text and not PREMATURE_HINT_RE.search(text):
         self.session.final_message = text
 
       if not reply.calls:
-        if visible(reply.text) and reply.finish == "length":
-          nudges, head = 0, head + reply.text
+        if visible(reply.text) and not is_harmony_leak and reply.finish == "length":
+          nudges, head, empty_nudge_active = 0, head + reply.text, False
           self.messages.append({
               "role": "user",
               "content": (
@@ -1179,7 +1192,8 @@ class RoleAgent:
           })
           await self._maybe_compact(reserve_sec)
           continue
-        if visible(reply.text):
+        if text:
+          empty_nudge_active = False
           is_premature = (
               self.require_finish_guard
               and premature_nudges < MAX_PREMATURE_NUDGES
@@ -1209,30 +1223,41 @@ class RoleAgent:
             await self._maybe_compact(reserve_sec)
             continue
           return text or (self.session.final_message if self.update_final else "")
-        if nudges >= 3:
+        if nudges >= MAX_EMPTY_NUDGES:
           return text or (self.session.final_message if self.update_final else "")
         nudges += 1
         extra_hint = ""
-        if reply.finish == "length" and self._downshift_effort():
+        if is_harmony_leak:
+          extra_hint = (
+              " Your previous turn emitted raw channel tags as plain text"
+              " instead of a structured function call. Invoke a proper tool"
+              " call directly."
+          )
+        elif (reply.finish == "length" or nudges >= 2) and self._downshift_effort():
           await self.session.log(
               f"effort[{self.phase}]: downshifted to {self.current_effort}"
-              " after empty length-truncated turn"
+              f" after empty turn #{nudges} (finish={reply.finish})"
           )
           extra_hint = (
-              " Your previous turn exhausted its output limit during internal"
-              " reasoning. Keep reasoning concise and emit a direct tool call."
+              " Your previous turn produced no visible output or tool call"
+              " during internal reasoning. Keep reasoning concise and emit one"
+              " direct tool call now (e.g., inspect_document, bash, write_file,"
+              " or finish_task)."
           )
-        self.messages.append({
-            "role": "user",
-            "content": (
-                "Continue the task with your next concrete tool call."
-                + extra_hint
-            ),
-        })
+        nudge_text = (
+            f"Continue the task with your next concrete tool call (retry {nudges})."
+            + extra_hint
+        )
+        # Never stack consecutive user nudge messages (breaks Harmony/OpenAI templates).
+        if empty_nudge_active and self.messages and self.messages[-1]["role"] == "user":
+          self.messages[-1]["content"] = nudge_text
+        else:
+          self.messages.append({"role": "user", "content": nudge_text})
+          empty_nudge_active = True
         await self._maybe_compact(reserve_sec)
         continue
 
-      nudges, head = 0, ""
+      nudges, head, empty_nudge_active = 0, "", False
       finish_accepted_summary: str | None = None
       for call, args in zip(reply.calls.values(), arguments):
         self.tool_call_count += 1
@@ -1260,9 +1285,14 @@ class RoleAgent:
           diag = self.guard.observe(call["name"], args, result)
           if diag:
             result += "\n\n" + diag
-        self.messages.append(
-            {"role": "tool", "tool_call_id": call["id"], "content": result}
-        )
+        tool_msg: dict[str, Any] = {
+            "role": "tool",
+            "tool_call_id": call["id"],
+            "content": result,
+        }
+        if INCLUDE_TOOL_NAME:
+          tool_msg["name"] = call["name"]
+        self.messages.append(tool_msg)
       if finish_accepted_summary is not None:
         final_txt = (
             finish_accepted_summary
