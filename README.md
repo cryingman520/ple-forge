@@ -5,7 +5,7 @@ An open-source (Apache 2.0) autonomous agent harness built for **Google - Agent 
 ## Architecture Highlights
 
 1. **Zero-Pollution Serve-Side Engineering Tools (`eng_tools.py`)**
-   - `inspect_document`: Fast structured inspection, regex search, and auditing for `.pdf` (PyMuPDF), `.xlsx`/`.xlsm` (values + formulas + Excel error scan), `.docx`, `.dxf` (CAD callouts & layers), `.ifc` (STEP schema/entity summary), `.zip` (contents + CRC check), and `.csv`/text files — all running inside the serve container without writing temporary files into `/app`.
+   - `inspect_document`: Fast structured inspection, regex search, and deep auditing for **entire directories** (inventory with archive flags + cross-file regex search), `.pdf` (PyMuPDF), `.xlsx`/`.xlsm` (values + formulas + error scan), `.docx`, `.dxf` (CAD callouts, coordinates, modelspace extents & layer geometry), `.ifc` (STEP schema + lightweight `IFCPROPERTYSET` property dump), `.zip` (CRC + wrapper-folder warning + 0-byte detection + automatic embedded `.xlsx` formula audit), and `.csv`/text files — all leaving `/app` clean.
    - `calc_units`: Isolated unit-safe Python calculator pre-loaded with `numpy`, `scipy`, `sympy`, and `pint` (`ureg`, `Q_`).
 2. **Compaction-Safe Engineering State Ledger (`ENABLE_LEDGER`)**
    - Tracks workspace `assets`, `constraints` (`hard` vs `soft` vs `objective`), `deliverables`, and verified `calculations` in serve-side memory/`/tmp`.
@@ -13,10 +13,11 @@ An open-source (Apache 2.0) autonomous agent harness built for **Google - Agent 
 3. **Independent Read-Only Principal Engineer Auditor (`ENABLE_VERIFIER`)**
    - Fresh-context peer review targeting PLE's `s = 0.4 p + 0.6 G O'` scoring structure: checks deliverable contracts, hard constraint zero-violation gate (`G = 1`), independent numerical spot-checks, cross-document consistency, and MCP app state updates.
    - Automatically bypassed on trivial smoke/MCP check tasks.
-4. **Pareto Cost & Stability Controls (`ENABLE_CACHE_SAFE_COMPACT`, `ENABLE_PREMATURE_STOP_GUARD`, `ENABLE_ADAPTIVE_EFFORT`, `ENABLE_GUARDRAILS`)**
-   - **Cache-Safe Atomic Compaction**: Anchors context tracking to real API `prompt_tokens` (ignoring thinking/signature bloat) and performs single atomic ledger-preserving compaction instead of incremental per-turn in-place trimming that invalidates prompt caches.
-   - **Premature-Stop Guard & Completion Contract**: Blocks mid-task narration exits and verifies declared deliverables exist on disk via `finish_task` before handing off to peer review.
-   - Phase-aware reasoning effort (`explore` -> `solve` -> `verify`), automatic Claude prompt-caching breakpoints, Gemini thought-signature preservation, turn/time pacing checkpoints, and repeated-failure loop diagnostics.
+4. **Pareto Cost & Stability Controls (`ENABLE_CACHE_SAFE_COMPACT`, `ENABLE_FRESH_REPAIR`, `ENABLE_EFFICIENCY_GUARD`, `ENABLE_PREMATURE_STOP_GUARD`, `ENABLE_ADAPTIVE_EFFORT`)**
+   - **Cache-Safe Atomic Compaction**: Anchors context tracking to real API `prompt_tokens` (ignoring thinking/signature bloat) and performs single atomic ledger-preserving compaction (4k summary cap) instead of incremental per-turn in-place trimming that invalidates prompt caches.
+   - **Adaptive Fresh-Context Surgical Repair (`ENABLE_FRESH_REPAIR`)**: Launches repair in a lean ~3.5k context carrying task + Ledger + Auditor defect list for open-weight models, empty-stop recovery, or >95k contexts.
+   - **Anti-Rewrite Efficiency Guard & Deliverable Pre-Flight Gate (`ENABLE_EFFICIENCY_GUARD`)**: Detects full-script heredoc sprawl to push incremental `edit_file` workflows, triggers turn 35/65 pacing checkpoints, and auto-audits `.zip`/`.xlsx` deliverables inside `finish_task` before handing off to peer review.
+   - Cross-model stream hardening (null-delta guard, Harmony `role=tool` name & leak guard, non-stacking empty-stop recovery), Claude prompt-caching breakpoints, and Gemini thought-signature preservation.
 
 ## Ablation Toggles (`submission.yaml` -> `env:`)
 
@@ -30,6 +31,9 @@ An open-source (Apache 2.0) autonomous agent harness built for **Google - Agent 
 | `ENABLE_GUARDRAILS` | `"1"` | Enable stuck-loop & consecutive failure diagnostics |
 | `ENABLE_PREMATURE_STOP_GUARD` | `"1"` | Block narration-only exits & require disk-verified `finish_task` |
 | `ENABLE_CACHE_SAFE_COMPACT` | `"1"` | API-anchored token tracking + atomic compaction (prevents KV cache thrashing) |
+| `ENABLE_FRESH_REPAIR` | `"1"` | Adaptive fresh-context surgical repair for open-weight/long-context recovery |
+| `ENABLE_EFFICIENCY_GUARD` | `"1"` | Detect full-script bash rewrite sprawl & nudge incremental `edit_file` workflow |
+| `PACING_TURN_1` / `PACING_TURN_2` | `"35"` / `"65"` | Early deliverable assembly and final audit/packaging checkpoints |
 | `ENABLE_ADAPTIVE_EFFORT` | `"1"` | Lower effort during initial file discovery, high during solve & audit |
 | `COMPACT_AT_TOKENS` | `"140000"` | Real prompt-token threshold before atomic compaction (auto-capped for 128k models) |
 

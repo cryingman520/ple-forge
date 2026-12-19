@@ -91,6 +91,7 @@ ENABLE_PREMATURE_STOP_GUARD = _env_bool("ENABLE_PREMATURE_STOP_GUARD", True)
 ENABLE_ADAPTIVE_EFFORT = _env_bool("ENABLE_ADAPTIVE_EFFORT", True)
 ENABLE_CACHE_SAFE_COMPACT = _env_bool("ENABLE_CACHE_SAFE_COMPACT", True)
 ENABLE_FRESH_REPAIR = _env_bool("ENABLE_FRESH_REPAIR", True)
+ENABLE_EFFICIENCY_GUARD = _env_bool("ENABLE_EFFICIENCY_GUARD", True)
 FRESH_REPAIR_TOKEN_THRESHOLD = int(
     os.environ.get("FRESH_REPAIR_TOKEN_THRESHOLD", "95000")
 )
@@ -99,8 +100,8 @@ MAX_VERIFY_ROUNDS = int(os.environ.get("MAX_VERIFY_ROUNDS", "2"))
 MAX_AUDITOR_TURNS = int(os.environ.get("MAX_AUDITOR_TURNS", "14"))
 VERIFY_MIN_TOOL_CALLS = int(os.environ.get("VERIFY_MIN_TOOL_CALLS", "4"))
 EXPLORE_MAX_TURNS = int(os.environ.get("EXPLORE_MAX_TURNS", "4"))
-PACING_TURN_1 = int(os.environ.get("PACING_TURN_1", "50"))
-PACING_TURN_2 = int(os.environ.get("PACING_TURN_2", "90"))
+PACING_TURN_1 = int(os.environ.get("PACING_TURN_1", "35"))
+PACING_TURN_2 = int(os.environ.get("PACING_TURN_2", "65"))
 
 EFFORT_SOLVE = _resolve_effort(os.environ.get("EFFORT_SOLVE", "high"))
 EFFORT_VERIFY = _resolve_effort(os.environ.get("EFFORT_VERIFY", "high"))
@@ -255,22 +256,29 @@ CORE_TOOLS = [
 ENG_TOOL_SPECS = [
     tool_spec(
         "inspect_document",
-        "Inspect PDF, XLSX, DOCX, DXF, IFC, ZIP, CSV, or text files from the"
-        " task container without creating any temporary files. Supports summary,"
-        " regex search, PDF pages, XLSX sheet values+formulas, XLSX formula"
-        " error audit, DXF callouts, and ZIP integrity check.",
+        "Inspect PDF, XLSX, DOCX, DXF, IFC, ZIP, CSV, text files, OR entire"
+        " directories from the task container without creating temp files."
+        " Supports: directory inventory/cross-file search, PDF pages/regex,"
+        " XLSX values+formulas+error audit, DXF callouts+coords+layer geometry,"
+        " IFC property sets (mode='psets'), and deep ZIP audit (CRC, 0-byte,"
+        " wrapper-dir check, embedded XLSX formula scan).",
         ["path"],
-        path={"type": "string", "description": "File path in task container."},
+        path={
+            "type": "string",
+            "description": "File or directory path in task container.",
+        },
         mode={
             "type": "string",
             "description": (
                 "One of: summary (default), search, pages (PDF), sheet (XLSX),"
-                " audit (XLSX/ZIP), full (DOCX), text (DXF)."
+                " audit (XLSX/ZIP), full (DOCX), text/layer (DXF), psets (IFC)."
             ),
         },
         query={
             "type": "string",
-            "description": "Case-insensitive regex/keyword for search/text mode.",
+            "description": (
+                "Case-insensitive regex/keyword for search/text/layer/psets."
+            ),
         },
         pages={
             "type": "string",
@@ -756,6 +764,7 @@ class SharedRuntime:
     self.ledger = eng_tools.EngineeringLedger(
         str(session.task.get("session") or "default")
     )
+    self._finish_warned: set[str] = set()
     self.metrics: dict[str, Any] = {
         "started_at": time.monotonic(),
         "model": MODEL,
@@ -763,6 +772,8 @@ class SharedRuntime:
         "tool_calls": collections.Counter(),
         "verify_rounds": 0,
         "compactions": 0,
+        "efficiency_nudges": 0,
+        "finish_rejects": 0,
         "verdicts": [],
     }
 
@@ -934,6 +945,7 @@ class SharedRuntime:
         if isinstance(paths, str):
           paths = [paths]
         missing: list[str] = []
+        existing: list[str] = []
         for raw_p in paths:
           p = self.resolve_path(str(raw_p).strip())
           if not p:
@@ -943,12 +955,55 @@ class SharedRuntime:
           )
           if "OK" not in (chk.get("output") or ""):
             missing.append(p)
+          else:
+            existing.append(p)
         if missing:
+          self.metrics["finish_rejects"] += 1
           return (
               "error: finish_task REJECTED — these declared deliverables are"
               f" missing or empty: {', '.join(missing)}. Create and verify"
               " them before calling finish_task again."
           )
+        # Automated pre-flight audit on declared ZIP / XLSX deliverables.
+        if ENABLE_ENG_TOOLS:
+          critical_issues: list[str] = []
+          first_time_warnings: list[str] = []
+          for p in existing:
+            ext = posixpath.splitext(p)[1].lower()
+            if ext not in (".zip", ".xlsx", ".xlsm"):
+              continue
+            audit = await self.inspector.inspect(p, mode="audit", refresh=True)
+            if (
+                audit.startswith("error:")
+                or "CORRUPT entry" in audit
+                or "[CRITICAL]" in audit
+                or (
+                    "formula_errors=" in audit
+                    and "formula_errors=0" not in audit
+                )
+            ):
+              critical_issues.append(f"{p}:\n{audit[:1500]}")
+            elif "[WARNING]" in audit and p not in self._finish_warned:
+              self._finish_warned.add(p)
+              first_time_warnings.append(f"{p}:\n{audit[:1200]}")
+          if critical_issues:
+            self.metrics["finish_rejects"] += 1
+            return (
+                "error: finish_task REJECTED — automated deliverable integrity"
+                " audit found CRITICAL defect(s):\n\n"
+                + "\n\n".join(critical_issues)
+                + "\n\nFix every defect above and call finish_task again."
+            )
+          if first_time_warnings:
+            self.metrics["finish_rejects"] += 1
+            return (
+                "error: finish_task PAUSED — automated archive audit flagged a"
+                " structural warning:\n\n"
+                + "\n\n".join(first_time_warnings)
+                + "\n\nVerify whether files belong at the zip root per task"
+                " requirements. Repackage if needed, or call finish_task again"
+                " if the nested layout is explicitly required."
+            )
         return "ACCEPTED: deliverables verified on disk."
       if name == "bash":
         cap = int(self.session.limits.get("exec_timeout_sec") or 600)
@@ -1062,6 +1117,10 @@ class RoleAgent:
     self.pacing_stage = 0
     self.initial_stage_left: float | None = None
     self.exited_on_empty = False
+    self.py_scripts_written: set[str] = set()
+    self.large_heredoc_writes = 0
+    self.edit_file_uses = 0
+    self.efficiency_nudge_stage = 0
 
   def _effort_kwargs(self) -> dict[str, Any]:
     if not self.effort_supported or not self.current_effort:
@@ -1093,8 +1152,15 @@ class RoleAgent:
     return True
 
   def _track_writes(self, name: str, args: dict[str, Any]) -> None:
-    if name in ("write_file", "edit_file", "mcp_call") or name in self.rt.mcp:
+    if name == "edit_file":
       self.write_events += 1
+      self.edit_file_uses += 1
+    elif name in ("write_file", "mcp_call") or name in self.rt.mcp:
+      self.write_events += 1
+      if name == "write_file":
+        p = str(args.get("path") or "")
+        if p.endswith(".py"):
+          self.py_scripts_written.add(posixpath.basename(p))
     elif name == "bash":
       cmd = str(args.get("command") or "")
       if re.search(
@@ -1102,6 +1168,49 @@ class RoleAgent:
           cmd,
       ):
         self.write_events += 1
+      m_py = re.search(
+          r"(?:<<\s*['\"]?\w+['\"]?\s*>\s*|>\s*|\btee\s+)([^\s;&|]+\.py)\b",
+          cmd,
+      )
+      if m_py:
+        self.py_scripts_written.add(posixpath.basename(m_py.group(1)))
+        if len(cmd) > 1200:
+          self.large_heredoc_writes += 1
+
+  def _check_efficiency_guard(self) -> str | None:
+    if not ENABLE_EFFICIENCY_GUARD or self.read_only or not self.require_finish_guard:
+      return None
+    n_scripts = len(self.py_scripts_written)
+    if (
+        self.efficiency_nudge_stage == 0
+        and (
+            (n_scripts >= 3 and self.edit_file_uses == 0)
+            or self.large_heredoc_writes >= 2
+        )
+    ):
+      self.efficiency_nudge_stage = 1
+      self.rt.metrics["efficiency_nudges"] += 1
+      sample = ", ".join(sorted(self.py_scripts_written)[:6])
+      return (
+          f"[EFFICIENCY GUARD] You have rewritten {n_scripts} full Python"
+          f" script(s) ({sample}) without incremental edits. Stop creating"
+          " duplicate scripts via bash heredocs—maintain ONE consolidated"
+          " solver using edit_file for surgical changes, and execute it now to"
+          " generate the actual requested deliverables at their exact paths."
+      )
+    if (
+        self.efficiency_nudge_stage == 1
+        and (n_scripts >= 6 or self.large_heredoc_writes >= 5)
+    ):
+      self.efficiency_nudge_stage = 2
+      self.rt.metrics["efficiency_nudges"] += 1
+      return (
+          f"[EFFICIENCY GUARD] Script sprawl detected ({n_scripts} .py files,"
+          f" {self.large_heredoc_writes} large bash rewrites). Stop writing new"
+          " scripts—patch your existing script with edit_file, generate and"
+          " audit all required deliverables immediately, then call finish_task."
+      )
+    return None
 
   def _log_heartbeat(self, reply: Reply, called_names: list[str]) -> None:
     u = reply.usage
@@ -1291,6 +1400,9 @@ class RoleAgent:
           diag = self.guard.observe(call["name"], args, result)
           if diag:
             result += "\n\n" + diag
+        eff_diag = self._check_efficiency_guard()
+        if eff_diag:
+          result += "\n\n" + eff_diag
         tool_msg: dict[str, Any] = {
             "role": "tool",
             "tool_call_id": call["id"],
@@ -1861,7 +1973,9 @@ async def solve(session: taskbridge.Session) -> str:
       f" mcp={len(session.mcp_servers)} eng_tools={ENABLE_ENG_TOOLS}"
       f" ledger={ENABLE_LEDGER} verifier={ENABLE_VERIFIER}"
       f" adaptive_effort={ENABLE_ADAPTIVE_EFFORT}"
-      f" cache_safe_compact={ENABLE_CACHE_SAFE_COMPACT}",
+      f" cache_safe_compact={ENABLE_CACHE_SAFE_COMPACT}"
+      f" fresh_repair={ENABLE_FRESH_REPAIR}"
+      f" efficiency_guard={ENABLE_EFFICIENCY_GUARD}",
       file=sys.stderr,
       flush=True,
   )
@@ -2015,6 +2129,8 @@ async def solve(session: taskbridge.Session) -> str:
       "model": MODEL,
       "verify_rounds": rt.metrics["verify_rounds"],
       "compactions": rt.metrics["compactions"],
+      "efficiency_nudges": rt.metrics["efficiency_nudges"],
+      "finish_rejects": rt.metrics["finish_rejects"],
       "phases": rt.metrics["phases"],
       "tool_calls": dict(rt.metrics["tool_calls"]),
   }
