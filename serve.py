@@ -90,6 +90,10 @@ ENABLE_GUARDRAILS = _env_bool("ENABLE_GUARDRAILS", True)
 ENABLE_PREMATURE_STOP_GUARD = _env_bool("ENABLE_PREMATURE_STOP_GUARD", True)
 ENABLE_ADAPTIVE_EFFORT = _env_bool("ENABLE_ADAPTIVE_EFFORT", True)
 ENABLE_CACHE_SAFE_COMPACT = _env_bool("ENABLE_CACHE_SAFE_COMPACT", True)
+ENABLE_FRESH_REPAIR = _env_bool("ENABLE_FRESH_REPAIR", True)
+FRESH_REPAIR_TOKEN_THRESHOLD = int(
+    os.environ.get("FRESH_REPAIR_TOKEN_THRESHOLD", "95000")
+)
 
 MAX_VERIFY_ROUNDS = int(os.environ.get("MAX_VERIFY_ROUNDS", "2"))
 MAX_AUDITOR_TURNS = int(os.environ.get("MAX_AUDITOR_TURNS", "14"))
@@ -1057,6 +1061,7 @@ class RoleAgent:
     self.early_build_nudged = False
     self.pacing_stage = 0
     self.initial_stage_left: float | None = None
+    self.exited_on_empty = False
 
   def _effort_kwargs(self) -> dict[str, Any]:
     if not self.effort_supported or not self.current_effort:
@@ -1224,6 +1229,7 @@ class RoleAgent:
             continue
           return text or (self.session.final_message if self.update_final else "")
         if nudges >= MAX_EMPTY_NUDGES:
+          self.exited_on_empty = True
           return text or (self.session.final_message if self.update_final else "")
         nudges += 1
         extra_hint = ""
@@ -1554,9 +1560,12 @@ class RoleAgent:
       tool_choice: str,
       reserve: float,
       head: str | None = None,
+      max_output_override: int | None = None,
   ) -> Reply:
     left = self.session.time_left()
     self.max_output = self.output_limit()
+    if max_output_override is not None:
+      self.max_output = max(MIN_OUTPUT, min(self.max_output, max_output_override))
     reply = Reply()
 
     async def read():
@@ -1742,6 +1751,7 @@ class RoleAgent:
           + [{"role": "user", "content": prompts.SUMMARY_PROMPT}],
           "none",
           reserve_sec,
+          max_output_override=4096,
       )
     except (openai.APIError, StreamCut, asyncio.TimeoutError) as exc:
       await self.session.log(
@@ -1945,20 +1955,59 @@ async def solve(session: taskbridge.Session) -> str:
       left = session.time_left()
       if left is not None and left < finish_margin + MIN_VERIFY_SEC:
         break
-      fix_prompt = (
-          f"An independent Principal Engineer peer-reviewed your deliverables"
-          f" (Audit Round {r_idx}) and flagged these specific defects:\n\n"
-          f"{verdict}\n\n"
-          "Fix every `[CRITICAL]` and `[MAJOR]` issue, verify each fix with"
-          " code/tools, update the ledger if used, and call finish_task with"
-          " your updated summary."
+      use_fresh_repair = ENABLE_FRESH_REPAIR and (
+          IS_GPT_OSS
+          or worker.exited_on_empty
+          or worker.current_prompt_tokens() > FRESH_REPAIR_TOKEN_THRESHOLD
       )
-      worker.phase = f"repair_{r_idx}"
-      worker.current_effort = EFFORT_SOLVE
-      summary = (
-          await worker.run_prompt(fix_prompt, reserve_sec=finish_margin)
-          or summary
-      )
+      if use_fresh_repair:
+        fix_prompt = (
+            f"## Original Engineering Task\n{session.instruction}\n\n"
+            + (f"{ledger_block}\n\n" if ledger_block else "")
+            + f"## Previous Delivery Summary (Round {r_idx})\n{summary}\n\n"
+            + "## Independent Principal Engineer Audit Defects\n"
+            f"{verdict}\n\n"
+            "Existing workspace files and scripts are already on disk in"
+            f" `{session.workdir}`. Fix every `[CRITICAL]` and `[MAJOR]`"
+            " defect surgically, verify each fix with tools/code (e.g."
+            " `inspect_document(..., mode='audit')`), and call `finish_task`"
+            " with your updated summary."
+        )
+        repair_agent = RoleAgent(
+            runtime=rt,
+            phase=f"repair_{r_idx}",
+            system_prompt=worker_system,
+            read_only=False,
+            initial_effort=EFFORT_SOLVE,
+            target_effort=EFFORT_SOLVE,
+            update_final=True,
+            include_finish=ENABLE_PREMATURE_STOP_GUARD,
+            require_finish_guard=ENABLE_PREMATURE_STOP_GUARD,
+        )
+        await session.log(
+            f"repair[{r_idx}]: using fresh surgical context"
+            f" (gpt_oss={IS_GPT_OSS}, prev_empty={worker.exited_on_empty},"
+            f" prev_tokens={worker.current_prompt_tokens()})"
+        )
+        summary = (
+            await repair_agent.run_prompt(fix_prompt, reserve_sec=finish_margin)
+            or summary
+        )
+      else:
+        fix_prompt = (
+            f"An independent Principal Engineer peer-reviewed your deliverables"
+            f" (Audit Round {r_idx}) and flagged these specific defects:\n\n"
+            f"{verdict}\n\n"
+            "Fix every `[CRITICAL]` and `[MAJOR]` issue, verify each fix with"
+            " code/tools, update the ledger if used, and call finish_task with"
+            " your updated summary."
+        )
+        worker.phase = f"repair_{r_idx}"
+        worker.current_effort = EFFORT_SOLVE
+        summary = (
+            await worker.run_prompt(fix_prompt, reserve_sec=finish_margin)
+            or summary
+        )
 
   elapsed = round(time.monotonic() - rt.metrics["started_at"], 1)
   metrics_summary = {
