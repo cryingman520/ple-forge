@@ -1547,16 +1547,21 @@ class RoleAgent:
         reply.usage = chunk.usage or reply.usage
         if not chunk.choices:
           continue
-        delta = chunk.choices[0].delta
-        reply.finish = chunk.choices[0].finish_reason or reply.finish
-        reply.text += delta.content or ""
+        choice = chunk.choices[0]
+        if choice is None:
+          continue
+        reply.finish = choice.finish_reason or reply.finish
+        delta = choice.delta
+        if delta is None:
+          continue
+        reply.text += getattr(delta, "content", None) or ""
         reply.reasoning += (
             getattr(delta, "reasoning_content", None)
             or getattr(delta, "reasoning", None)
             or ""
         )
         reply.extra = merged(reply.extra, extra_fields(delta, DELTA_FIELDS))
-        for part in delta.tool_calls or []:
+        for part in getattr(delta, "tool_calls", None) or []:
           reply.add_call(part)
 
     try:
