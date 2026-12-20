@@ -92,16 +92,20 @@ ENABLE_ADAPTIVE_EFFORT = _env_bool("ENABLE_ADAPTIVE_EFFORT", True)
 ENABLE_CACHE_SAFE_COMPACT = _env_bool("ENABLE_CACHE_SAFE_COMPACT", True)
 ENABLE_FRESH_REPAIR = _env_bool("ENABLE_FRESH_REPAIR", True)
 ENABLE_EFFICIENCY_GUARD = _env_bool("ENABLE_EFFICIENCY_GUARD", True)
+ENABLE_DOC_COVERAGE_AUDIT = _env_bool("ENABLE_DOC_COVERAGE_AUDIT", True)
 FRESH_REPAIR_TOKEN_THRESHOLD = int(
-    os.environ.get("FRESH_REPAIR_TOKEN_THRESHOLD", "95000")
+    os.environ.get("FRESH_REPAIR_TOKEN_THRESHOLD", "160000")
 )
 
 MAX_VERIFY_ROUNDS = int(os.environ.get("MAX_VERIFY_ROUNDS", "2"))
 MAX_AUDITOR_TURNS = int(os.environ.get("MAX_AUDITOR_TURNS", "14"))
+MAX_WORKER_TURNS = int(os.environ.get("MAX_WORKER_TURNS", "120"))
+MAX_REPAIR_TURNS = int(os.environ.get("MAX_REPAIR_TURNS", "25"))
 VERIFY_MIN_TOOL_CALLS = int(os.environ.get("VERIFY_MIN_TOOL_CALLS", "4"))
 EXPLORE_MAX_TURNS = int(os.environ.get("EXPLORE_MAX_TURNS", "4"))
-PACING_TURN_1 = int(os.environ.get("PACING_TURN_1", "35"))
-PACING_TURN_2 = int(os.environ.get("PACING_TURN_2", "65"))
+PACING_TURN_1 = int(os.environ.get("PACING_TURN_1", "30"))
+PACING_TURN_2 = int(os.environ.get("PACING_TURN_2", "60"))
+PACING_TURN_3 = int(os.environ.get("PACING_TURN_3", "90"))
 
 EFFORT_SOLVE = _resolve_effort(os.environ.get("EFFORT_SOLVE", "high"))
 EFFORT_VERIFY = _resolve_effort(os.environ.get("EFFORT_VERIFY", "high"))
@@ -186,6 +190,29 @@ BAD_REQUEST = frozenset({
 })
 TRIVIAL_NO_EXTRA_RE = re.compile(r"do not create any other files", re.I)
 WRITE_TOOL_NAMES = frozenset({"write_file", "edit_file"})
+READ_ONLY_MCP_MUTATING_RE = re.compile(
+    r"(?:^|[_\-/])(send|delete|remove|create|update|write|post|edit|put|patch"
+    r"|upload|reply|forward|archive|move|set|add|insert|append|draft|publish"
+    r"|submit|mark|approve|reject|close|cancel|assign)(?:$|[_\-/])",
+    re.I,
+)
+PROJECT_DOC_EXTS = frozenset({
+    ".pdf",
+    ".docx",
+    ".xlsx",
+    ".xlsm",
+    ".csv",
+    ".tsv",
+    ".txt",
+    ".md",
+    ".dxf",
+    ".ifc",
+    ".json",
+    ".yaml",
+    ".yml",
+    ".xml",
+    ".eml",
+})
 
 client = openai.AsyncOpenAI(
     base_url=os.environ.get("MODEL_BASE_URL"),
@@ -271,7 +298,8 @@ ENG_TOOL_SPECS = [
             "type": "string",
             "description": (
                 "One of: summary (default), search, pages (PDF), sheet (XLSX),"
-                " audit (XLSX/ZIP), full (DOCX), text/layer (DXF), psets (IFC)."
+                " audit (XLSX/ZIP/IFC/CSV), full (DOCX), text/layer (DXF),"
+                " psets (IFC)."
             ),
         },
         query={
@@ -759,12 +787,17 @@ class SharedRuntime:
     self.mcp: dict[str, tuple[MCPServer, dict[str, Any]]] = {}
     self.mcp_direct_tools: list[dict[str, Any]] = []
     self.mcp_catalog_mode = False
+    self.mcp_catalog_summary = ""
     self.mcp_doc = ""
     self.inspector = eng_tools.DocumentInspector(session)
     self.ledger = eng_tools.EngineeringLedger(
         str(session.task.get("session") or "default")
     )
     self._finish_warned: set[str] = set()
+    self.project_docs: list[str] = []
+    self.template_docs: list[str] = []
+    self.archive_docs: list[str] = []
+    self.read_docs: set[str] = set()
     self.metrics: dict[str, Any] = {
         "started_at": time.monotonic(),
         "model": MODEL,
@@ -787,6 +820,162 @@ class SharedRuntime:
     bucket["input"] += prompt
     bucket["output"] += completion
     bucket["cached"] += cached
+
+  @staticmethod
+  def _format_grouped_mcp_catalog(
+      servers: dict[str, list[str]],
+  ) -> str:
+    """Formats a large MCP tool list grouped by app/domain namespace."""
+    lines: list[str] = []
+    priority_re = re.compile(
+        r"(?:^|_)(list|search|find|get|read|inbox|messages|send|create|write|draft|export)",
+        re.I,
+    )
+    for srv_name, names in servers.items():
+      groups: dict[str, list[str]] = {}
+      prefix = f"{srv_name}__"
+      for full_name in names:
+        short = full_name[len(prefix) :] if full_name.startswith(prefix) else full_name
+        tok = re.split(r"[_\-.]+", short, maxsplit=1)[0].lower() or "general"
+        groups.setdefault(tok, []).append(full_name)
+      # Merge single-tool prefixes into 'other' when there are many groups
+      if len(groups) > 16:
+        merged_groups: dict[str, list[str]] = {}
+        for grp, gnames in groups.items():
+          if len(gnames) == 1:
+            merged_groups.setdefault("other", []).extend(gnames)
+          else:
+            merged_groups[grp] = gnames
+        groups = merged_groups
+      lines.append(
+          f"  - Server `{srv_name}` ({len(names)} tools across {len(groups)} app group(s)):"
+      )
+      for grp, gnames in sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+        ordered = sorted(
+            gnames, key=lambda n: (0 if priority_re.search(n) else 1, n)
+        )
+        shown = ordered[:8]
+        more = f" (+{len(gnames) - len(shown)} more; use mcp_find({grp!r}))" if len(gnames) > len(shown) else ""
+        lines.append(f"    * `{grp}` ({len(gnames)}): {', '.join(shown)}{more}")
+    return "\n".join(lines)
+
+  async def scan_workspace_docs(self) -> None:
+    """Read-only startup inventory of active project docs, templates, and archives."""
+    if not ENABLE_DOC_COVERAGE_AUDIT or not hasattr(self.session, "exec"):
+      return
+    scan_code = (
+        "import json, os\n"
+        f"root = {json.dumps(self.session.workdir)}\n"
+        f"exts = set({json.dumps(sorted(PROJECT_DOC_EXTS))})\n"
+        "skip_dirs = {'.git','__pycache__','node_modules','.venv','venv','output','submission','.apps_data','tools'}\n"
+        "active, templates, archives = [], [], []\n"
+        "for dp, dirs, files in os.walk(root):\n"
+        "  dirs[:] = sorted(d for d in dirs if not d.startswith('.') and d.lower() not in skip_dirs)\n"
+        "  for fn in sorted(files):\n"
+        "    if fn.startswith('.'): continue\n"
+        "    ext = os.path.splitext(fn)[1].lower()\n"
+        "    if ext not in exts: continue\n"
+        "    p = os.path.join(dp, fn)\n"
+        "    rel = os.path.relpath(p, root)\n"
+        "    low = rel.lower()\n"
+        "    if any(k in low for k in ('archive','superseded','obsolete','old_rev')):\n"
+        "      archives.append(p)\n"
+        "    elif 'template' in low:\n"
+        "      templates.append(p)\n"
+        "    else:\n"
+        "      active.append(p)\n"
+        "    if len(active) + len(templates) + len(archives) >= 250:\n"
+        "      break\n"
+        "  if len(active) + len(templates) + len(archives) >= 250:\n"
+        "    break\n"
+        "print(json.dumps({'active': active, 'templates': templates, 'archives': archives}))\n"
+    )
+    try:
+      res = await self.session.exec(f"python3 -c {json.dumps(scan_code)}", 20)
+      raw = (res.get("output") or "").strip()
+      if not raw or not raw.startswith("{"):
+        return
+      data = json.loads(raw)
+      self.project_docs = list(data.get("active") or [])
+      self.template_docs = list(data.get("templates") or [])
+      self.archive_docs = list(data.get("archives") or [])
+      await self.session.log(
+          f"workspace docs: active={len(self.project_docs)},"
+          f" templates={len(self.template_docs)},"
+          f" archive={len(self.archive_docs)}"
+      )
+    except Exception:  # pylint: disable=broad-exception-caught
+      pass
+
+  def mark_doc_read(self, target: str, is_bash: bool = False) -> None:
+    """Records project documents inspected via read_file, inspect_document, or bash."""
+    if not self.project_docs and not self.template_docs:
+      return
+    all_docs = self.project_docs + self.template_docs
+    if not is_bash:
+      full = self.resolve_path(target)
+      base = posixpath.basename(full)
+      for doc in all_docs:
+        if doc == full or (base and posixpath.basename(doc) == base):
+          self.read_docs.add(doc)
+      return
+    # For bash, credit explicit filename mentions or directory-loop readers
+    bulk_reader = bool(
+        re.search(
+            r"\b(os\.walk|os\.listdir|glob\.glob|rglob|pdftotext|openpyxl|docx|fitz|pypdf|ezdxf|ifcopenshell)\b",
+            target,
+        )
+    )
+    for doc in all_docs:
+      base = posixpath.basename(doc)
+      if base and base in target:
+        self.read_docs.add(doc)
+      elif bulk_reader:
+        parent = posixpath.basename(posixpath.dirname(doc))
+        if parent and parent in target:
+          self.read_docs.add(doc)
+
+  def unread_project_docs(self) -> list[str]:
+    return [d for d in self.project_docs if d not in self.read_docs]
+
+  def render_doc_coverage(self) -> str:
+    if not ENABLE_DOC_COVERAGE_AUDIT or not (self.project_docs or self.template_docs):
+      return ""
+    unread = self.unread_project_docs()
+    read_cnt = len(self.project_docs) - len(unread)
+    lines = [
+        "## Workspace Document Coverage",
+        f"- Active source documents: {read_cnt}/{len(self.project_docs)} directly opened"
+        f" (templates: {len(self.template_docs)}, archive/superseded: {len(self.archive_docs)}).",
+    ]
+    if self.template_docs:
+      lines.append(
+          "- Submittal templates detected: "
+          + ", ".join(f"`{p}`" for p in self.template_docs[:15])
+      )
+    if unread:
+      lines.append(
+          f"- Potentially UNREAD active source documents ({len(unread)} — check"
+          " for missed binding clauses, errata, RFIs, or site overrides):"
+      )
+      for p in unread[:30]:
+        lines.append(f"  - `{p}`")
+    return "\n".join(lines)
+
+  def _suggest_doc_path(self, raw_path: str) -> str:
+    if not raw_path or raw_path.startswith("/"):
+      return ""
+    clean = raw_path.lstrip("./")
+    base = posixpath.basename(clean)
+    all_docs = self.project_docs + self.template_docs + self.archive_docs
+    matches = [
+        d for d in all_docs if d.endswith("/" + clean) or posixpath.basename(d) == base
+    ]
+    if len(matches) == 1:
+      return f" (did you mean {matches[0]!r}?)"
+    if 1 < len(matches) <= 4:
+      return f" (matching paths: {', '.join(matches)})"
+    return ""
 
   async def connect_mcp(self) -> None:
     for spec in self.session.mcp_servers:
@@ -828,16 +1017,16 @@ class SharedRuntime:
         and base_count + len(functions) <= MAX_TOOLS
     ):
       self.mcp_direct_tools = functions
-      self.mcp_doc = prompts.MCP_DIRECT
+      self.mcp_doc = prompts.MCP_DIRECT + prompts.MCP_WORKFLOW_RULE
     else:
       self.mcp_catalog_mode = True
       servers: dict[str, list[str]] = {}
       for name, (server, _) in self.mcp.items():
         servers.setdefault(server.name, []).append(name)
-      self.mcp_doc = prompts.MCP_CATALOG.format(
-          catalog="\n".join(
-              f"  - {s}: {', '.join(names)}" for s, names in servers.items()
-          )
+      self.mcp_catalog_summary = self._format_grouped_mcp_catalog(servers)
+      self.mcp_doc = (
+          prompts.MCP_CATALOG.format(catalog=self.mcp_catalog_summary)
+          + prompts.MCP_WORKFLOW_RULE
       )
 
   def build_tools(
@@ -861,24 +1050,36 @@ class SharedRuntime:
     return tools
 
   def find_mcp(self, query: str) -> str:
-    words = [w for w in re.split(r"[^a-z0-9]+", query.lower()) if w]
+    q_clean = (query or "").strip()
+    if q_clean in ("", "*", "all", "list") and self.mcp_catalog_summary:
+      return clip(
+          "MCP App Groups (pass an app keyword such as 'email', 'slack', 'word',"
+          " 'excel', 'pdf', 'calendar', or 'drive' to inspect schemas):\n"
+          + self.mcp_catalog_summary
+      )
+    words = [w for w in re.split(r"[^a-z0-9]+", q_clean.lower()) if w]
 
     def score(item):
       name, (_, t) = item
       text = f"{name} {t.get('description') or ''}".lower()
       return (
-          (query == name) * 100
+          (q_clean == name) * 100
           + sum(w in name.lower() for w in words) * 3
           + sum(w in text for w in words)
       )
 
     best = [
         item
-        for item in sorted(self.mcp.items(), key=score, reverse=True)[:8]
+        for item in sorted(self.mcp.items(), key=score, reverse=True)[:10]
         if score(item) > 0
     ]
     if not best:
-      return f"no tool matches {query!r}; check tool names in the system prompt"
+      hint = (
+          f"\nAvailable groups:\n{self.mcp_catalog_summary[:2000]}"
+          if self.mcp_catalog_summary
+          else ""
+      )
+      return f"no tool matches {query!r}; check tool names in the system prompt.{hint}"
     found = [
         f"{name}: {(t.get('description') or '')[:400]}\nparameters:"
         f" {json.dumps(t.get('inputSchema') or {})}"
@@ -913,24 +1114,39 @@ class SharedRuntime:
         mcp_args = json.loads(mcp_args) if isinstance(mcp_args, str) else mcp_args
         if target not in self.mcp:
           return f"error: no tool named {target!r}; use mcp_find"
+        if read_only and READ_ONLY_MCP_MUTATING_RE.search(target):
+          return (
+              f"error: mutating MCP tool {target!r} is blocked in read-only"
+              " auditor mode"
+          )
         server, t = self.mcp[target]
         return clip(await server.call(t["name"], mcp_args))
       if name in self.mcp:
+        if read_only and READ_ONLY_MCP_MUTATING_RE.search(name):
+          return (
+              f"error: mutating MCP tool {name!r} is blocked in read-only"
+              " auditor mode"
+          )
         server, t = self.mcp[name]
         return clip(await server.call(t["name"], args))
       if name == "mcp_find":
         return self.find_mcp(str(args.get("query", "")))
       if name == "inspect_document" and ENABLE_ENG_TOOLS:
-        return clip(
-            await self.inspector.inspect(
-                path=str(args.get("path", "")),
-                mode=str(args.get("mode", "summary")),
-                query=str(args.get("query", "")),
-                pages=str(args.get("pages", "")),
-                sheet=str(args.get("sheet", "")),
-                refresh=bool(args.get("refresh", read_only)),
-            )
-        )
+        raw_p = str(args.get("path", ""))
+        try:
+          out_doc = await self.inspector.inspect(
+              path=raw_p,
+              mode=str(args.get("mode", "summary")),
+              query=str(args.get("query", "")),
+              pages=str(args.get("pages", "")),
+              sheet=str(args.get("sheet", "")),
+              refresh=bool(args.get("refresh", read_only)),
+          )
+        except taskbridge.TaskError as exc:
+          return f"error: {exc}{self._suggest_doc_path(raw_p)}"
+        if not out_doc.startswith("error:"):
+          self.mark_doc_read(raw_p, is_bash=False)
+        return clip(out_doc)
       if name == "calc_units" and ENABLE_ENG_TOOLS:
         return clip(
             await eng_tools.run_calc_units(
@@ -964,13 +1180,13 @@ class SharedRuntime:
               f" missing or empty: {', '.join(missing)}. Create and verify"
               " them before calling finish_task again."
           )
-        # Automated pre-flight audit on declared ZIP / XLSX deliverables.
+        # Automated pre-flight audit on declared ZIP / XLSX / IFC / CSV deliverables.
         if ENABLE_ENG_TOOLS:
           critical_issues: list[str] = []
           first_time_warnings: list[str] = []
           for p in existing:
             ext = posixpath.splitext(p)[1].lower()
-            if ext not in (".zip", ".xlsx", ".xlsm"):
+            if ext not in (".zip", ".xlsx", ".xlsm", ".ifc", ".csv", ".tsv"):
               continue
             audit = await self.inspector.inspect(p, mode="audit", refresh=True)
             if (
@@ -997,12 +1213,12 @@ class SharedRuntime:
           if first_time_warnings:
             self.metrics["finish_rejects"] += 1
             return (
-                "error: finish_task PAUSED — automated archive audit flagged a"
-                " structural warning:\n\n"
+                "error: finish_task PAUSED — automated deliverable audit"
+                " flagged a structural warning:\n\n"
                 + "\n\n".join(first_time_warnings)
-                + "\n\nVerify whether files belong at the zip root per task"
-                " requirements. Repackage if needed, or call finish_task again"
-                " if the nested layout is explicitly required."
+                + "\n\nVerify whether this layout/sheet structure matches task"
+                " requirements. Fix if needed, or call finish_task again if"
+                " intentionally required."
             )
         return "ACCEPTED: deliverables verified on disk."
       if name == "bash":
@@ -1010,10 +1226,13 @@ class SharedRuntime:
         left = self.session.time_left()
         if left is not None:
           cap = min(cap, max(1, int(left - finish_margin)))
+        cmd_str = str(args["command"])
         result = await self.session.exec(
-            str(args["command"]),
+            cmd_str,
             taskbridge.positive_int(args.get("timeout_sec"), 120, cap),
         )
+        if result.get("exit_code") == 0:
+          self.mark_doc_read(cmd_str, is_bash=True)
         if not read_only:
           # A shell script may create/update files; prevent stale cache reads.
           self.inspector._cache.clear()  # pylint: disable=protected-access
@@ -1023,7 +1242,12 @@ class SharedRuntime:
             f"{result['output'] or '(no output)'}"
         )
       if name == "read_file":
-        data = await self.session.read_file(self.resolve_path(str(args["path"])))
+        raw_p = str(args["path"])
+        try:
+          data = await self.session.read_file(self.resolve_path(raw_p))
+        except taskbridge.TaskError as exc:
+          return f"error: {exc}{self._suggest_doc_path(raw_p)}"
+        self.mark_doc_read(raw_p, is_bash=False)
         if b"\0" in data[:8192]:
           return (
               f"{args['path']} is a binary file ({len(data)} bytes); use"
@@ -1119,6 +1343,8 @@ class RoleAgent:
     self.exited_on_empty = False
     self.py_scripts_written: set[str] = set()
     self.large_heredoc_writes = 0
+    self.write_file_py_calls = 0
+    self.large_write_file_calls = 0
     self.edit_file_uses = 0
     self.efficiency_nudge_stage = 0
 
@@ -1159,8 +1385,12 @@ class RoleAgent:
       self.write_events += 1
       if name == "write_file":
         p = str(args.get("path") or "")
+        content_len = len(str(args.get("content") or ""))
         if p.endswith(".py"):
           self.py_scripts_written.add(posixpath.basename(p))
+          self.write_file_py_calls += 1
+          if content_len > 2500:
+            self.large_write_file_calls += 1
     elif name == "bash":
       cmd = str(args.get("command") or "")
       if re.search(
@@ -1186,26 +1416,35 @@ class RoleAgent:
         and (
             (n_scripts >= 3 and self.edit_file_uses == 0)
             or self.large_heredoc_writes >= 2
+            or (self.write_file_py_calls >= 4 and self.edit_file_uses == 0)
+            or self.large_write_file_calls >= 4
         )
     ):
       self.efficiency_nudge_stage = 1
       self.rt.metrics["efficiency_nudges"] += 1
       sample = ", ".join(sorted(self.py_scripts_written)[:6])
       return (
-          f"[EFFICIENCY GUARD] You have rewritten {n_scripts} full Python"
-          f" script(s) ({sample}) without incremental edits. Stop creating"
-          " duplicate scripts via bash heredocs—maintain ONE consolidated"
-          " solver using edit_file for surgical changes, and execute it now to"
-          " generate the actual requested deliverables at their exact paths."
+          f"[EFFICIENCY GUARD] You have written/rewritten {n_scripts} Python"
+          f" script(s) ({sample}; write_file_py={self.write_file_py_calls},"
+          f" bash_heredoc={self.large_heredoc_writes}) with excessive full-file"
+          " rewrites. Stop creating or overwriting whole scripts—maintain ONE"
+          " consolidated solver using targeted edit_file patches, and execute"
+          " it now to generate the actual requested deliverables."
       )
     if (
         self.efficiency_nudge_stage == 1
-        and (n_scripts >= 6 or self.large_heredoc_writes >= 5)
+        and (
+            n_scripts >= 6
+            or self.large_heredoc_writes >= 5
+            or self.write_file_py_calls >= 8
+            or self.large_write_file_calls >= 7
+        )
     ):
       self.efficiency_nudge_stage = 2
       self.rt.metrics["efficiency_nudges"] += 1
       return (
           f"[EFFICIENCY GUARD] Script sprawl detected ({n_scripts} .py files,"
+          f" {self.write_file_py_calls} write_file .py calls,"
           f" {self.large_heredoc_writes} large bash rewrites). Stop writing new"
           " scripts—patch your existing script with edit_file, generate and"
           " audit all required deliverables immediately, then call finish_task."
@@ -1439,7 +1678,7 @@ class RoleAgent:
       if (
           not self.read_only
           and self.require_finish_guard
-          and self.pacing_stage < 2
+          and self.pacing_stage < 3
       ):
         stage_frac = (
             max(0.0, (left - reserve_sec) / self.initial_stage_left)
@@ -1447,25 +1686,52 @@ class RoleAgent:
             else 1.0
         )
         if self.pacing_stage < 1 and (
-            self.turn_count >= PACING_TURN_1 or stage_frac <= 0.55
+            self.turn_count >= PACING_TURN_1 or stage_frac <= 0.60
         ):
           self.pacing_stage = 1
+          unread = (
+              self.rt.unread_project_docs()
+              if ENABLE_DOC_COVERAGE_AUDIT
+              else []
+          )
+          unread_note = ""
+          if unread:
+            sample_u = ", ".join(posixpath.basename(u) for u in unread[:8])
+            more_u = f" (+{len(unread) - 8} more)" if len(unread) > 8 else ""
+            unread_note = (
+                f" Note: {len(unread)} active project doc(s) have not been"
+                f" opened directly yet ({sample_u}{more_u})—verify none hold"
+                " binding constraints, errata, or RFIs before locking design."
+            )
           self.messages[-1]["content"] += (
               f"\n\n[PACING CHECKPOINT 1 — turn {self.turn_count}] Transition"
               " from exploratory analysis to assembling the actual requested"
               " deliverable files at their exact paths. Save key verified"
               " parameters and code limits via ledger_update so they are never"
-              " re-read or lost."
+              f" re-read or lost.{unread_note}"
           )
         elif self.pacing_stage < 2 and (
-            self.turn_count >= PACING_TURN_2 or stage_frac <= 0.25
+            self.turn_count >= PACING_TURN_2 or stage_frac <= 0.30
         ):
           self.pacing_stage = 2
           self.messages[-1]["content"] += (
               f"\n\n[PACING CHECKPOINT 2 — turn {self.turn_count}] Finalize"
               " your consolidated solver, generate and audit every requested"
-              " deliverable (e.g. inspect_document mode='audit' for ZIP/XLSX),"
-              " and call finish_task while leaving room for peer review."
+              " deliverable (use inspect_document mode='audit' for"
+              " ZIP/XLSX/IFC/CSV), verify any constraint register cites exact"
+              " project filenames and covers every binding requirement, and"
+              " prepare to call finish_task."
+          )
+        elif self.pacing_stage < 3 and (
+            self.turn_count >= PACING_TURN_3 or stage_frac <= 0.15
+        ):
+          self.pacing_stage = 3
+          self.messages[-1]["content"] += (
+              f"\n\n[PACING CHECKPOINT 3 — turn {self.turn_count}] URGENT"
+              " WRAP-UP: Stop writing new exploratory scripts. Package your"
+              " verified deliverables now, run final pre-flight audits, and"
+              " call finish_task within the next 10-15 turns so peer review"
+              " can run cleanly."
           )
       if left is not None:
         step_left = max(0, int((left - reserve_sec) // 60))
@@ -1975,7 +2241,8 @@ async def solve(session: taskbridge.Session) -> str:
       f" adaptive_effort={ENABLE_ADAPTIVE_EFFORT}"
       f" cache_safe_compact={ENABLE_CACHE_SAFE_COMPACT}"
       f" fresh_repair={ENABLE_FRESH_REPAIR}"
-      f" efficiency_guard={ENABLE_EFFICIENCY_GUARD}",
+      f" efficiency_guard={ENABLE_EFFICIENCY_GUARD}"
+      f" doc_coverage={ENABLE_DOC_COVERAGE_AUDIT}",
       file=sys.stderr,
       flush=True,
   )
@@ -1989,6 +2256,8 @@ async def solve(session: taskbridge.Session) -> str:
       else min(FINISH_MARGIN_SEC, max(total, 0.0) / 4.0)
   )
   is_trivial = bool(TRIVIAL_NO_EXTRA_RE.search(session.instruction))
+  if ENABLE_DOC_COVERAGE_AUDIT and not is_trivial:
+    await rt.scan_workspace_docs()
 
   # Reserve a slice for independent auditing on non-trivial timed tasks.
   if ENABLE_VERIFIER and not is_trivial and total is not None and total > 900:
@@ -2015,7 +2284,12 @@ async def solve(session: taskbridge.Session) -> str:
       require_finish_guard=ENABLE_PREMATURE_STOP_GUARD and not is_trivial,
   )
 
-  summary = await worker.run_prompt(session.instruction, reserve_sec=worker_reserve)
+  worker_max_turns = (
+      MAX_WORKER_TURNS if (MAX_WORKER_TURNS > 0 and not is_trivial) else None
+  )
+  summary = await worker.run_prompt(
+      session.instruction, reserve_sec=worker_reserve, max_turns=worker_max_turns
+  )
 
   # Run independent fresh-context Principal Engineer audit on real tasks.
   should_verify = (
@@ -2033,7 +2307,12 @@ async def solve(session: taskbridge.Session) -> str:
       rt.metrics["verify_rounds"] = r_idx
       # Clear document cache so the auditor reads freshly written deliverables.
       rt.inspector._cache.clear()  # pylint: disable=protected-access
-      auditor_system = prompts.AUDITOR_SYSTEM.format(workdir=session.workdir)
+      auditor_system = prompts.AUDITOR_SYSTEM.format(
+          workdir=session.workdir,
+          mcp_auditor_note=(
+              prompts.AUDITOR_MCP_NOTE if rt.mcp else ""
+          ),
+      )
       auditor = RoleAgent(
           runtime=rt,
           phase=f"auditor_{r_idx}",
@@ -2046,8 +2325,10 @@ async def solve(session: taskbridge.Session) -> str:
           require_finish_guard=False,
       )
       ledger_block = rt.ledger.render_compact() if ENABLE_LEDGER else ""
+      doc_cov_block = rt.render_doc_coverage()
       audit_prompt = (
           f"## Original Engineering Task\n{session.instruction}\n\n"
+          + (f"{doc_cov_block}\n\n" if doc_cov_block else "")
           + (f"{ledger_block}\n\n" if ledger_block else "")
           + f"## Engineer's Delivery Summary (Round {r_idx})\n{summary}"
       )
@@ -2069,14 +2350,19 @@ async def solve(session: taskbridge.Session) -> str:
       left = session.time_left()
       if left is not None and left < finish_margin + MIN_VERIFY_SEC:
         break
+      is_short_ctx_model = IS_GPT_OSS or any(
+          m in MODEL.lower() for m in COMPACT_128K_MODELS
+      )
       use_fresh_repair = ENABLE_FRESH_REPAIR and (
-          IS_GPT_OSS
+          is_short_ctx_model
           or worker.exited_on_empty
           or worker.current_prompt_tokens() > FRESH_REPAIR_TOKEN_THRESHOLD
       )
+      repair_max_turns = MAX_REPAIR_TURNS if MAX_REPAIR_TURNS > 0 else None
       if use_fresh_repair:
         fix_prompt = (
             f"## Original Engineering Task\n{session.instruction}\n\n"
+            + (f"{doc_cov_block}\n\n" if doc_cov_block else "")
             + (f"{ledger_block}\n\n" if ledger_block else "")
             + f"## Previous Delivery Summary (Round {r_idx})\n{summary}\n\n"
             + "## Independent Principal Engineer Audit Defects\n"
@@ -2100,11 +2386,15 @@ async def solve(session: taskbridge.Session) -> str:
         )
         await session.log(
             f"repair[{r_idx}]: using fresh surgical context"
-            f" (gpt_oss={IS_GPT_OSS}, prev_empty={worker.exited_on_empty},"
+            f" (short_ctx={is_short_ctx_model}, prev_empty={worker.exited_on_empty},"
             f" prev_tokens={worker.current_prompt_tokens()})"
         )
         summary = (
-            await repair_agent.run_prompt(fix_prompt, reserve_sec=finish_margin)
+            await repair_agent.run_prompt(
+                fix_prompt,
+                reserve_sec=finish_margin,
+                max_turns=repair_max_turns,
+            )
             or summary
         )
       else:
@@ -2112,18 +2402,28 @@ async def solve(session: taskbridge.Session) -> str:
             f"An independent Principal Engineer peer-reviewed your deliverables"
             f" (Audit Round {r_idx}) and flagged these specific defects:\n\n"
             f"{verdict}\n\n"
-            "Fix every `[CRITICAL]` and `[MAJOR]` issue, verify each fix with"
-            " code/tools, update the ledger if used, and call finish_task with"
-            " your updated summary."
+            "Fix every `[CRITICAL]` and `[MAJOR]` issue surgically using"
+            " `edit_file` where possible, verify each fix with code/tools,"
+            " update the ledger if used, and call `finish_task` with your"
+            " updated summary."
         )
         worker.phase = f"repair_{r_idx}"
         worker.current_effort = EFFORT_SOLVE
+        await session.log(
+            f"repair[{r_idx}]: reusing KV-cached worker context"
+            f" (prev_tokens={worker.current_prompt_tokens()})"
+        )
         summary = (
-            await worker.run_prompt(fix_prompt, reserve_sec=finish_margin)
+            await worker.run_prompt(
+                fix_prompt,
+                reserve_sec=finish_margin,
+                max_turns=repair_max_turns,
+            )
             or summary
         )
 
   elapsed = round(time.monotonic() - rt.metrics["started_at"], 1)
+  unread_final = rt.unread_project_docs()
   metrics_summary = {
       "elapsed_sec": elapsed,
       "model": MODEL,
@@ -2131,6 +2431,12 @@ async def solve(session: taskbridge.Session) -> str:
       "compactions": rt.metrics["compactions"],
       "efficiency_nudges": rt.metrics["efficiency_nudges"],
       "finish_rejects": rt.metrics["finish_rejects"],
+      "mcp_tools": len(rt.mcp),
+      "doc_coverage": {
+          "active_total": len(rt.project_docs),
+          "active_read": len(rt.project_docs) - len(unread_final),
+          "templates": len(rt.template_docs),
+      },
       "phases": rt.metrics["phases"],
       "tool_calls": dict(rt.metrics["tool_calls"]),
   }

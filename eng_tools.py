@@ -529,20 +529,42 @@ class DocumentInspector:
       if mode == "audit":
         errors: list[str] = []
         uncached_formulas = 0
+        header_only_sheets: list[str] = []
+        sheet_row_counts: dict[str, int] = {}
         for sname in names:
           ws_v, ws_f = wb_val[sname], wb_frm[sname]
+          non_empty_rows = 0
           for row_v, row_f in zip(ws_v.iter_rows(), ws_f.iter_rows()):
+            row_has_data = False
             for cv, cf in zip(row_v, row_f):
+              if cv.value is not None or cf.value is not None:
+                row_has_data = True
               v_str = "" if cv.value is None else str(cv.value)
               f_str = "" if cf.value is None else str(cf.value)
               if any(tok in v_str for tok in EXCEL_ERROR_TOKENS):
                 errors.append(f"{sname}!{cv.coordinate}: value={v_str} formula={f_str}")
               elif f_str.startswith("=") and cv.value is None:
                 uncached_formulas += 1
+            if row_has_data:
+              non_empty_rows += 1
+          sheet_row_counts[sname] = non_empty_rows
+          if non_empty_rows <= 1:
+            header_only_sheets.append(f"{sname}({non_empty_rows}r)")
         out = [
             f"XLSX Audit: {path} | sheets={names} | formula_errors={len(errors)}"
             f" | uncached_formulas={uncached_formulas}"
+            f" | header_only_sheets={len(header_only_sheets)}"
         ]
+        if header_only_sheets:
+          is_critical_empty = (
+              len(header_only_sheets) == len(names)
+              or (len(header_only_sheets) >= 2 and len(header_only_sheets) * 2 >= len(names))
+          )
+          sev = "[CRITICAL]" if is_critical_empty else "[WARNING]"
+          out.append(
+              f"{sev} Empty or header-only worksheet(s) (<=1 non-empty row):"
+              f" {', '.join(header_only_sheets[:20])}"
+          )
         if errors:
           out.append("Formula errors (first 50):")
           out.extend(f"  - {e}" for e in errors[:50])
@@ -552,8 +574,8 @@ class DocumentInspector:
               " cached values; recalculate with LibreOffice if graders read"
               " cached values."
           )
-        else:
-          out.append("No Excel formula errors detected.")
+        elif not header_only_sheets:
+          out.append("No Excel formula errors or empty sheets detected.")
         return _clip("\n".join(out))
 
       if mode == "search" and query:
@@ -858,14 +880,130 @@ class DocumentInspector:
           elem_psets.setdefault(obj_id, {})[pset_name] = pdict
     return elem_labels, elem_psets
 
+  @staticmethod
+  def _split_step_args(arg_str: str) -> list[str]:
+    """Splits top-level STEP entity arguments respecting quotes and parens."""
+    args: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    in_str = False
+    i = 0
+    n = len(arg_str)
+    while i < n:
+      ch = arg_str[i]
+      if in_str:
+        buf.append(ch)
+        if ch == "'":
+          if i + 1 < n and arg_str[i + 1] == "'":
+            buf.append("'")
+            i += 1
+          else:
+            in_str = False
+      else:
+        if ch == "'":
+          in_str = True
+          buf.append(ch)
+        elif ch == "(":
+          depth += 1
+          buf.append(ch)
+        elif ch == ")":
+          depth = max(0, depth - 1)
+          buf.append(ch)
+        elif ch == "," and depth == 0:
+          args.append("".join(buf).strip())
+          buf = []
+        else:
+          buf.append(ch)
+      i += 1
+    if buf or args:
+      args.append("".join(buf).strip())
+    return args
+
+  def _audit_ifc(self, path: str, text: str, schema_name: str, entities: collections.Counter) -> str:
+    """Validates IFC STEP structure, IFCPROJECT UnitsInContext, and length units."""
+    critical: list[str] = []
+    warnings: list[str] = []
+    if "ISO-10303-21;" not in text or "DATA;" not in text:
+      critical.append("[CRITICAL] Missing STEP ISO-10303-21 header or DATA section.")
+    if schema_name == "unknown":
+      critical.append("[CRITICAL] Missing FILE_SCHEMA declaration (e.g. IFC4 or IFC2X3).")
+
+    # Index entity id -> (type, args)
+    raw_map: dict[str, tuple[str, str]] = {}
+    for m in re.finditer(r"#(\d+)\s*=\s*(IFC[A-Z0-9_]+)\s*\(([^;]*)\)\s*;", text):
+      raw_map[m.group(1)] = (m.group(2), m.group(3))
+
+    projects = [(eid, args) for eid, (et, args) in raw_map.items() if et == "IFCPROJECT"]
+    if not projects:
+      critical.append("[CRITICAL] Missing IFCPROJECT entity.")
+    else:
+      for eid, args in projects:
+        parts = self._split_step_args(args)
+        if len(parts) < 9:
+          critical.append(
+              f"[CRITICAL] IFCPROJECT#{eid} has only {len(parts)} attributes"
+              " (expected 9; missing 9th attribute UnitsInContext). Use"
+              " ifcopenshell.api('unit.assign_unit') or pass all 9 attributes."
+          )
+        else:
+          unit_ref = parts[8].strip()
+          m_ref = re.fullmatch(r"#(\d+)", unit_ref)
+          if not m_ref:
+            critical.append(
+                f"[CRITICAL] IFCPROJECT#{eid} UnitsInContext (arg 9) is"
+                f" {unit_ref!r}; must reference an IFCUNITASSIGNMENT entity."
+            )
+          elif m_ref.group(1) not in raw_map or raw_map[m_ref.group(1)][0] != "IFCUNITASSIGNMENT":
+            critical.append(
+                f"[CRITICAL] IFCPROJECT#{eid} UnitsInContext {unit_ref} does not"
+                " point to a valid IFCUNITASSIGNMENT."
+            )
+
+    if entities.get("IFCUNITASSIGNMENT", 0) == 0:
+      critical.append("[CRITICAL] Missing IFCUNITASSIGNMENT entity (no units assigned).")
+
+    has_length_unit = any(
+        et in ("IFCSIUNIT", "IFCCONVERSIONBASEDUNIT") and ".LENGTHUNIT." in args.upper()
+        for et, args in raw_map.values()
+    )
+    if not has_length_unit:
+      critical.append(
+          "[CRITICAL] Missing LENGTHUNIT definition (no IFCSIUNIT or"
+          " IFCCONVERSIONBASEDUNIT with .LENGTHUNIT.)."
+      )
+
+    if not any(
+        entities.get(k, 0) > 0
+        for k in ("IFCSITE", "IFCBUILDING", "IFCBUILDINGSTOREY")
+    ):
+      warnings.append(
+          "[WARNING] No spatial container (IFCSITE / IFCBUILDING /"
+          " IFCBUILDINGSTOREY) found."
+      )
+
+    out = [
+        f"IFC Audit: {path} | schema={schema_name} | entities={sum(entities.values())}"
+        f" | critical={len(critical)} | warnings={len(warnings)}"
+    ]
+    if critical or warnings:
+      out.extend(f"  ! {msg}" for msg in critical + warnings)
+    else:
+      out.append(
+          "IFC STEP structure, IFCPROJECT UnitsInContext, and LENGTHUNIT checks PASSED."
+      )
+    return _clip("\n".join(out))
+
   def _inspect_ifc(
       self, path: str, data: bytes, mode: str, query: str
   ) -> str:
     text = data.decode("utf-8", "replace")
     schema = re.search(r"FILE_SCHEMA\s*\(\s*\(\s*'([^']+)'", text)
+    schema_name = schema.group(1) if schema else "unknown"
     entities = collections.Counter(
         re.findall(r"#\d+\s*=\s*(IFC[A-Z0-9_]+)\s*\(", text)
     )
+    if mode == "audit":
+      return self._audit_ifc(path, text, schema_name, entities)
     if mode == "psets":
       elem_labels, elem_psets = self._parse_ifc_psets(text)
       pat = re.compile(query, re.I) if query else None
@@ -884,7 +1022,7 @@ class DocumentInspector:
           if len(rows) >= 120:
             break
       return _clip(
-          f"IFC Psets {path} ({schema.group(1) if schema else 'unknown'}):"
+          f"IFC Psets {path} ({schema_name}):"
           f" {len(rows)} element(s):\n"
           + ("\n".join(rows) or "(no property sets matched)")
       )
@@ -892,7 +1030,7 @@ class DocumentInspector:
       pat = re.compile(query, re.I)
       hits = [line.strip() for line in text.splitlines() if pat.search(line)][:80]
       return _clip(
-          f"IFC {path} ({schema.group(1) if schema else 'unknown'}):"
+          f"IFC {path} ({schema_name}):"
           f" {len(hits)} match(es) for {query!r}:\n"
           + ("\n".join(hits) or "(no matches)")
       )
@@ -910,7 +1048,7 @@ class DocumentInspector:
         )
     })[:40]
     out = [
-        f"IFC: {path} | schema={schema.group(1) if schema else 'unknown'}"
+        f"IFC: {path} | schema={schema_name}"
         f" | size={len(data)} bytes | total_entities={sum(entities.values())}",
         f"Top entity types: {dict(entities.most_common(30))}",
         f"Property sets ({len(pset_names)}): {pset_names} (use mode='psets' to dump values)",
@@ -926,7 +1064,6 @@ class DocumentInspector:
       rows: list[str] = []
       empty_files: list[str] = []
       file_entries: list[zipfile.ZipInfo] = []
-      embedded_xlsx_notes: list[str] = []
       for info in infos:
         is_dir = info.filename.endswith("/")
         if not is_dir:
@@ -959,9 +1096,11 @@ class DocumentInspector:
         warnings.append(
             f"[CRITICAL] Empty (0-byte) files inside zip: {', '.join(empty_files[:20])}"
         )
-      # Automatically audit embedded .xlsx/.xlsm files inside the zip for formula errors!
+      # Automatically audit embedded .xlsx/.xlsm, .ifc, and .csv/.tsv files!
+      embedded_notes: list[str] = []
       for info in file_entries:
-        if posixpath.splitext(info.filename)[1].lower() in (".xlsx", ".xlsm") and 0 < info.file_size <= 20_000_000:
+        sub_ext = posixpath.splitext(info.filename)[1].lower()
+        if sub_ext in (".xlsx", ".xlsm") and 0 < info.file_size <= 20_000_000:
           try:
             audit_txt = self._inspect_xlsx(
                 f"{path}::{info.filename}",
@@ -971,17 +1110,62 @@ class DocumentInspector:
                 sheet="",
             )
             first_line = audit_txt.splitlines()[0]
-            embedded_xlsx_notes.append(f"  * {first_line}")
+            embedded_notes.append(f"  * {first_line}")
             if "formula_errors=0" not in first_line:
               warnings.append(
                   f"[CRITICAL] Embedded workbook '{info.filename}' has Excel formula errors!"
               )
-              embedded_xlsx_notes.extend(
+              embedded_notes.extend(
                   "    " + ln for ln in audit_txt.splitlines()[1:12]
+              )
+            if "[CRITICAL]" in audit_txt:
+              warnings.append(
+                  f"[CRITICAL] Embedded workbook '{info.filename}' has empty/header-only worksheets!"
+              )
+              embedded_notes.extend(
+                  "    " + ln for ln in audit_txt.splitlines()[1:6] if "[CRITICAL]" in ln
               )
           except Exception as exc:  # pylint: disable=broad-exception-caught
             warnings.append(
                 f"[CRITICAL] Could not open embedded workbook '{info.filename}': {exc}"
+            )
+        elif sub_ext == ".ifc" and 0 < info.file_size <= 50_000_000:
+          try:
+            audit_txt = self._inspect_ifc(
+                f"{path}::{info.filename}",
+                zf.read(info.filename),
+                mode="audit",
+                query="",
+            )
+            embedded_notes.append(f"  * {audit_txt.splitlines()[0]}")
+            if "[CRITICAL]" in audit_txt:
+              warnings.append(
+                  f"[CRITICAL] Embedded IFC '{info.filename}' failed structural/unit audit!"
+              )
+              embedded_notes.extend(
+                  "    " + ln for ln in audit_txt.splitlines()[1:8]
+              )
+          except Exception as exc:  # pylint: disable=broad-exception-caught
+            warnings.append(
+                f"[CRITICAL] Could not inspect embedded IFC '{info.filename}': {exc}"
+            )
+        elif sub_ext in (".csv", ".tsv") and 0 < info.file_size <= 10_000_000:
+          try:
+            audit_txt = self._inspect_csv(
+                f"{path}::{info.filename}",
+                zf.read(info.filename),
+                sub_ext == ".tsv",
+                mode="audit",
+                query="",
+            )
+            embedded_notes.append(f"  * {audit_txt.splitlines()[0]}")
+            if "[CRITICAL]" in audit_txt:
+              warnings.append(
+                  f"[CRITICAL] Embedded table '{info.filename}' is empty or header-only!"
+              )
+          except Exception as exc:  # pylint: disable=broad-exception-caught
+            warnings.append(
+                f"[CRITICAL] Could not inspect embedded CSV '{info.filename}': {exc}"
             )
       status = f"CORRUPT entry: {bad}" if bad else "CRC OK"
       out = [
@@ -992,9 +1176,9 @@ class DocumentInspector:
         out.append("Audit alerts:")
         out.extend(f"  ! {w}" for w in warnings)
       out.extend(rows[:200])
-      if embedded_xlsx_notes:
-        out.append("Embedded XLSX audit:")
-        out.extend(embedded_xlsx_notes)
+      if embedded_notes:
+        out.append("Embedded file audits:")
+        out.extend(embedded_notes)
       return _clip("\n".join(out))
 
   def _inspect_csv(
@@ -1002,6 +1186,18 @@ class DocumentInspector:
   ) -> str:
     text = data.decode("utf-8", "replace")
     rows = list(csv.reader(io.StringIO(text), delimiter="\t" if tsv else ","))
+    non_empty = [r for r in rows if any(cell.strip() for cell in r)]
+    if mode == "audit":
+      cols = len(non_empty[0]) if non_empty else 0
+      out = [f"CSV Audit: {path} | non_empty_rows={len(non_empty)} | cols={cols}"]
+      if len(non_empty) <= 1:
+        out.append(
+            f"[CRITICAL] CSV '{path}' has only {len(non_empty)} non-empty row(s)"
+            " (empty or header-only; data rows are missing)."
+        )
+      else:
+        out.append("CSV has header + data rows.")
+      return _clip("\n".join(out))
     if mode == "search" and query:
       pat = re.compile(query, re.I)
       hits = [
