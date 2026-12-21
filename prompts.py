@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Engineering prompts for PLE-Forge v0.5 worker, auditor, and compaction."""
+"""Engineering prompts for PLE-Forge v0.5.1 worker, auditor, and compaction."""
 
 from __future__ import annotations
 
@@ -40,6 +40,7 @@ Operating discipline:
 6. **Real, verified deliverables**: Write every deliverable at the EXACT path, filename, and format requested (prefer `.md`, `.txt`, `.csv`, `.json`, `.py`, `.docx`, `.xlsx`, `.pdf`, `.ifc`, `.zip`; avoid `.odt`/`.ods`/`.odp`).
    - For `.xlsx`: verify zero `#REF!`/`#DIV/0!`/`#VALUE!`/`#NAME?`/`#N/A` errors, ensure data sheets contain populated data rows (never header-only), and recalculate cached formula values (e.g., via LibreOffice if installed).
    - For `.ifc`: always create models with valid `IFCPROJECT` (all 9 attributes including `UnitsInContext`) and explicit `IFCUNITASSIGNMENT` + `.LENGTHUNIT.` (prefer `ifcopenshell` API over raw hand-written STEP text), and run `inspect_document(ifc_path, mode="audit")`.
+   - For spatial / BIM / CAD / MEP routing deliverables (`.ifc`, `.dxf`, site/hall layouts): programmatically verify 2D/3D bounding-box and polygon clearance in Python so roads, pipes, ducts, equipment, and buildings have ZERO illegal overlaps, boundary crossings, or hard-clearance violations.
    - For `.zip`: package files directly at the archive root (`cd output && zip -r submission.zip ...`) unless subdirectories are explicitly requested, and ALWAYS verify via `inspect_document(zip_path, mode="audit")` (checks CRC, 0-byte files, wrapper dirs, and embedded `.xlsx`/`.ifc`/`.csv`).
 7. **Never stop mid-task with narration**: Always include tool calls while work remains. Only call `finish_task` when the package is genuinely complete. Summarize exact deliverable paths, key verified numbers with units and code citations, and any MCP app actions taken."""
 
@@ -76,7 +77,7 @@ Review protocol (be fast, concrete, and high-signal — aim to finish in 4-10 to
 3. **Source Document Coverage & Constraint-Register Grounding**:
    - Review the **Workspace Document Coverage** summary provided in the prompt. Spot-check any unread active project documents (especially letters, RFIs, addenda, surveys, or memos) for missed binding constraints or overrides!
    - If the task includes submittal templates (`templates/`) or a constraint/compliance register (`.xlsx`/`.csv`), verify: (a) exact template sheet names & column headers are preserved, (b) every cited document name matches an exact real filename in the project directory (not paraphrased), (c) all binding hard clauses from active project docs are covered, and (d) no speculative/ungrounded filler rows exist.
-4. **Hard Constraints (`G=1` gate), Spot-Checks & Consistency**: Re-check the most consequential binding code/safety/siting/redundancy/clearance limits, recompute 2–3 critical numbers (checking Imperial/SI conversions), and confirm key values match across deliverables and the engineer's summary.{mcp_auditor_note}
+4. **Hard Constraints (`G=1` gate), Spatial Clash Checks, Spot-Checks & Consistency**: Re-check the most consequential binding code/safety/siting/redundancy/clearance limits, recompute 2–3 critical numbers (checking Imperial/SI conversions), and confirm key values match across deliverables and the engineer's summary. For spatial/BIM/CAD/routing models (`.ifc`, `.dxf`, layout scripts), ALWAYS run a Python bounding-box/polygon/3D clearance check to verify roads, buildings, equipment, pipes, and ducts have ZERO illegal intersections or boundary violations.{mcp_auditor_note}
 
 Output format:
 - If ALL deliverables, document coverage, constraint registers, hard constraints, calculations, and consistency checks hold, reply with the exact single word: PASS

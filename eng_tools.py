@@ -29,6 +29,7 @@ import json
 import os
 import posixpath
 import re
+import shlex
 import sys
 import tempfile
 import zipfile
@@ -352,7 +353,7 @@ class DocumentInspector:
     if not hasattr(self.session, "exec"):
       return None
     chk = await self.session.exec(
-        f"test -d {json.dumps(full)} && echo IS_DIR || echo NOT_DIR", 15
+        f"test -d {shlex.quote(full)} && echo IS_DIR || echo NOT_DIR", 15
     )
     if "IS_DIR" not in (chk.get("output") or ""):
       return None
@@ -422,7 +423,7 @@ class DocumentInspector:
           "for h in hits: print('  -', h)\n"
       )
       res = await self.session.exec(
-          f"python3 -c {json.dumps(py_code)} {json.dumps(query)}", 60
+          f"python3 -c {shlex.quote(py_code)} {shlex.quote(query)}", 60
       )
       return _clip(res.get("output") or "(no directory search output)")
 
@@ -445,7 +446,7 @@ class DocumentInspector:
         "print(f'DIR: {root} | files={len(rows)}')\n"
         "print('\\n'.join(rows) or '(empty directory)')\n"
     )
-    res = await self.session.exec(f"python3 -c {json.dumps(inv_code)}", 30)
+    res = await self.session.exec(f"python3 -c {shlex.quote(inv_code)}", 30)
     return _clip(res.get("output") or "(empty directory)")
 
   def _inspect_pdf(

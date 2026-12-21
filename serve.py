@@ -39,6 +39,7 @@ import os
 import posixpath
 import random
 import re
+import shlex
 import sys
 import time
 import types
@@ -891,7 +892,7 @@ class SharedRuntime:
         "print(json.dumps({'active': active, 'templates': templates, 'archives': archives}))\n"
     )
     try:
-      res = await self.session.exec(f"python3 -c {json.dumps(scan_code)}", 20)
+      res = await self.session.exec(f"python3 -c {shlex.quote(scan_code)}", 20)
       raw = (res.get("output") or "").strip()
       if not raw or not raw.startswith("{"):
         return
@@ -1167,7 +1168,7 @@ class SharedRuntime:
           if not p:
             continue
           chk = await self.session.exec(
-              f"test -s {json.dumps(p)} && echo OK || echo MISSING", 30
+              f"test -s {shlex.quote(p)} && echo OK || echo MISSING", 30
           )
           if "OK" not in (chk.get("output") or ""):
             missing.append(p)
@@ -1348,10 +1349,17 @@ class RoleAgent:
     self.edit_file_uses = 0
     self.efficiency_nudge_stage = 0
 
-  def _effort_kwargs(self) -> dict[str, Any]:
-    if not self.effort_supported or not self.current_effort:
+  def _effort_kwargs(self, effort_override: str | None = None) -> dict[str, Any]:
+    if not self.effort_supported:
       return {}
-    return {"reasoning_effort": self.current_effort}
+    eff = (
+        _resolve_effort(effort_override)
+        if effort_override is not None
+        else self.current_effort
+    )
+    if not eff:
+      return {}
+    return {"reasoning_effort": eff}
 
   def _maybe_promote_effort(self, tool_names: list[str]) -> None:
     if self.current_effort == self.target_effort or not self.target_effort:
@@ -1939,6 +1947,7 @@ class RoleAgent:
       reserve: float,
       head: str | None = None,
       max_output_override: int | None = None,
+      effort_override: str | None = None,
   ) -> Reply:
     left = self.session.time_left()
     self.max_output = self.output_limit()
@@ -1948,7 +1957,9 @@ class RoleAgent:
 
     async def read():
       if self.responses:
-        await self.respond(reply, messages, tool_choice)
+        await self.respond(
+            reply, messages, tool_choice, effort_override=effort_override
+        )
         return
       stream = await client.chat.completions.create(
           model=MODEL,
@@ -1957,7 +1968,7 @@ class RoleAgent:
           tool_choice=tool_choice,
           stream=True,
           stream_options={"include_usage": True},
-          **self._effort_kwargs(),
+          **self._effort_kwargs(effort_override),
           **{self.token_limit: self.max_output},
       )
       async for chunk in stream:
@@ -2010,9 +2021,13 @@ class RoleAgent:
     return reply
 
   async def respond(
-      self, reply: Reply, messages: list[dict[str, Any]], tool_choice: str
+      self,
+      reply: Reply,
+      messages: list[dict[str, Any]],
+      tool_choice: str,
+      effort_override: str | None = None,
   ) -> None:
-    effort = self._effort_kwargs().get("reasoning_effort")
+    effort = self._effort_kwargs(effort_override).get("reasoning_effort")
     stream = await client.responses.create(
         model=MODEL,
         input=response_input(messages),
@@ -2129,7 +2144,8 @@ class RoleAgent:
           + [{"role": "user", "content": prompts.SUMMARY_PROMPT}],
           "none",
           reserve_sec,
-          max_output_override=4096,
+          max_output_override=12000,
+          effort_override="low",
       )
     except (openai.APIError, StreamCut, asyncio.TimeoutError) as exc:
       await self.session.log(
