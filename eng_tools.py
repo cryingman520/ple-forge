@@ -26,6 +26,7 @@ import csv
 import hashlib
 import io
 import json
+import math
 import os
 import posixpath
 import re
@@ -83,6 +84,265 @@ def _parse_page_spec(spec: str, total: int) -> list[int]:
         seen.add(p - 1)
         pages.append(p - 1)
   return pages[:40]
+
+
+# ---------------------------------------------------------------------------
+# Deterministic 2D footprint extraction & overlap audit for IFC (STEP) models.
+# ---------------------------------------------------------------------------
+_FLOAT_RE = re.compile(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?")
+# Detail / host elements whose footprints legitimately overlap others.
+FOOTPRINT_SKIP_TYPES = frozenset({
+    "IFCSITE", "IFCSPACE", "IFCSLAB", "IFCCOVERING", "IFCANNOTATION",
+    "IFCOPENINGELEMENT", "IFCZONE", "IFCGRID", "IFCWALL", "IFCWALLSTANDARDCASE",
+    "IFCCOLUMN", "IFCBEAM", "IFCMEMBER", "IFCDOOR", "IFCWINDOW", "IFCPLATE",
+    "IFCRAILING", "IFCSTAIR", "IFCSTAIRFLIGHT", "IFCRAMP", "IFCRAMPFLIGHT",
+    "IFCFOOTING", "IFCPILE", "IFCCURTAINWALL", "IFCROOF",
+})
+MAX_FOOTPRINTS = 600
+
+
+def _step_ref(tok: str | None) -> str | None:
+  m = re.fullmatch(r"#(\d+)", (tok or "").strip())
+  return m.group(1) if m else None
+
+
+def _step_floats(tok: str | None) -> list[float]:
+  return [float(x) for x in _FLOAT_RE.findall(tok or "")]
+
+
+def _step_ref_list(tok: str | None) -> list[str]:
+  return re.findall(r"#(\d+)", tok or "")
+
+
+def _t2_compose(parent: tuple[float, float, float], local: tuple[float, float, float]):
+  """Composes 2D rigid transforms (theta, tx, ty): world = parent(local(p))."""
+  pt, px, py = parent
+  lt, lx, ly = local
+  c, s = math.cos(pt), math.sin(pt)
+  return (pt + lt, c * lx - s * ly + px, s * lx + c * ly + py)
+
+
+def _t2_apply(t: tuple[float, float, float], pts: list[tuple[float, float]]):
+  th, tx, ty = t
+  c, s = math.cos(th), math.sin(th)
+  return [(c * x - s * y + tx, s * x + c * y + ty) for x, y in pts]
+
+
+def _poly_bbox(poly: list[tuple[float, float]]):
+  xs = [p[0] for p in poly]
+  ys = [p[1] for p in poly]
+  return min(xs), min(ys), max(xs), max(ys)
+
+
+def _seg_cross_strict(a, b, c, d, eps: float = 1e-9) -> bool:
+  def orient(p, q, r):
+    return (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+
+  o1, o2 = orient(a, b, c), orient(a, b, d)
+  o3, o4 = orient(c, d, a), orient(c, d, b)
+  return o1 * o2 < -eps and o3 * o4 < -eps
+
+
+def _point_in_poly(pt, poly) -> bool:
+  x, y = pt
+  inside = False
+  n = len(poly)
+  for i in range(n):
+    x1, y1 = poly[i]
+    x2, y2 = poly[(i + 1) % n]
+    if (y1 > y) != (y2 > y):
+      xin = (x2 - x1) * (y - y1) / (y2 - y1) + x1
+      if x < xin:
+        inside = not inside
+  return inside
+
+
+def _dist_to_boundary(pt, poly) -> float:
+  best = float("inf")
+  n = len(poly)
+  for i in range(n):
+    (x1, y1), (x2, y2) = poly[i], poly[(i + 1) % n]
+    dx, dy = x2 - x1, y2 - y1
+    seg2 = dx * dx + dy * dy
+    t = 0.0 if seg2 == 0 else max(0.0, min(1.0, ((pt[0] - x1) * dx + (pt[1] - y1) * dy) / seg2))
+    best = min(best, math.hypot(pt[0] - (x1 + t * dx), pt[1] - (y1 + t * dy)))
+  return best
+
+
+def _strictly_inside(pt, poly, eps: float = 1e-6) -> bool:
+  return _point_in_poly(pt, poly) and _dist_to_boundary(pt, poly) > eps
+
+
+def polygons_overlap(a: list[tuple[float, float]], b: list[tuple[float, float]]) -> bool:
+  """True when two simple polygons share interior area (edge contact is OK)."""
+  ax0, ay0, ax1, ay1 = _poly_bbox(a)
+  bx0, by0, bx1, by1 = _poly_bbox(b)
+  if ax1 <= bx0 + 1e-9 or bx1 <= ax0 + 1e-9 or ay1 <= by0 + 1e-9 or by1 <= ay0 + 1e-9:
+    return False
+  na, nb = len(a), len(b)
+  for i in range(na):
+    for j in range(nb):
+      if _seg_cross_strict(a[i], a[(i + 1) % na], b[j], b[(j + 1) % nb]):
+        return True
+  if any(_strictly_inside(p, b) for p in a) or any(_strictly_inside(p, a) for p in b):
+    return True
+  ca = (sum(p[0] for p in a) / na, sum(p[1] for p in a) / na)
+  cb = (sum(p[0] for p in b) / nb, sum(p[1] for p in b) / nb)
+  return _strictly_inside(ca, b) or _strictly_inside(cb, a)
+
+
+def ifc_footprints(
+    raw_map: dict[str, tuple[str, str]],
+) -> tuple[list[tuple[str, str, list[tuple[float, float]]]], int]:
+  """Extracts world-space 2D footprints of extruded products from STEP entities.
+
+  Supports IFCEXTRUDEDAREASOLID swept rectangle / circle / arbitrary closed
+  polyline profiles under IFCLOCALPLACEMENT chains (rotation about Z only).
+  Returns ([(label, ifc_type, polygon)], unsupported_representation_count).
+  """
+  split = DocumentInspector._split_step_args  # pylint: disable=protected-access
+  ident = (0.0, 0.0, 0.0)
+
+  def point2(ref):
+    item = raw_map.get(ref or "")
+    if not item:
+      return (0.0, 0.0)
+    vals = _step_floats(item[1])
+    return (vals[0], vals[1]) if len(vals) >= 2 else (0.0, 0.0)
+
+  def axis_t(ref):
+    item = raw_map.get(ref or "")
+    if not item or not item[0].startswith("IFCAXIS2PLACEMENT"):
+      return ident
+    parts = split(item[1])
+    if not parts:
+      return ident
+    x, y = point2(_step_ref(parts[0]))
+    dir_tok = parts[2] if item[0] == "IFCAXIS2PLACEMENT3D" and len(parts) > 2 else (
+        parts[1] if item[0] == "IFCAXIS2PLACEMENT2D" and len(parts) > 1 else "$"
+    )
+    theta = 0.0
+    d_item = raw_map.get(_step_ref(dir_tok) or "")
+    if d_item:
+      dv = _step_floats(d_item[1])
+      if len(dv) >= 2 and (abs(dv[0]) > 1e-12 or abs(dv[1]) > 1e-12):
+        theta = math.atan2(dv[1], dv[0])
+    return (theta, x, y)
+
+  def placement_t(ref, depth=0):
+    item = raw_map.get(ref or "")
+    if not item or item[0] != "IFCLOCALPLACEMENT" or depth > 25:
+      return ident
+    parts = split(item[1])
+    if len(parts) < 2:
+      return ident
+    parent = placement_t(_step_ref(parts[0]), depth + 1) if _step_ref(parts[0]) else ident
+    return _t2_compose(parent, axis_t(_step_ref(parts[1])))
+
+  def polyline_pts(ref):
+    item = raw_map.get(ref or "")
+    if not item or item[0] != "IFCPOLYLINE":
+      return []
+    return [point2(r) for r in _step_ref_list(item[1])]
+
+  def profile_poly(ref):
+    item = raw_map.get(ref or "")
+    if not item:
+      return None
+    et, args = item
+    parts = split(args)
+    try:
+      if et == "IFCRECTANGLEPROFILEDEF" and len(parts) >= 5:
+        xd, yd = float(parts[3]) / 2.0, float(parts[4]) / 2.0
+        pts = [(-xd, -yd), (xd, -yd), (xd, yd), (-xd, yd)]
+        return _t2_apply(axis_t(_step_ref(parts[2])), pts)
+      if et == "IFCCIRCLEPROFILEDEF" and len(parts) >= 4:
+        r = float(parts[3])
+        pts = [(r * math.cos(2 * math.pi * k / 24), r * math.sin(2 * math.pi * k / 24)) for k in range(24)]
+        return _t2_apply(axis_t(_step_ref(parts[2])), pts)
+      if et in ("IFCARBITRARYCLOSEDPROFILEDEF", "IFCARBITRARYPROFILEDEFWITHVOIDS") and len(parts) >= 3:
+        pts = polyline_pts(_step_ref(parts[2]))
+        if len(pts) >= 2 and pts[0] == pts[-1]:
+          pts = pts[:-1]
+        return pts if len(pts) >= 3 else None
+    except (ValueError, IndexError):
+      return None
+    return None
+
+  out: list[tuple[str, str, list[tuple[float, float]]]] = []
+  unsupported = 0
+  for eid, (et, args) in raw_map.items():
+    if et in FOOTPRINT_SKIP_TYPES or et.startswith("IFCREL"):
+      continue
+    parts = split(args)
+    if len(parts) < 7:
+      continue
+    place_ref, rep_ref = _step_ref(parts[5]), _step_ref(parts[6])
+    if not place_ref or not rep_ref:
+      continue
+    if raw_map.get(place_ref, ("",))[0] != "IFCLOCALPLACEMENT":
+      continue
+    pds = raw_map.get(rep_ref)
+    if not pds or pds[0] != "IFCPRODUCTDEFINITIONSHAPE":
+      continue
+    name_tok = parts[2].strip() if len(parts) > 2 else ""
+    name = name_tok.strip("'") if name_tok.startswith("'") else ""
+    label = name or f"#{eid}"
+    world_t = placement_t(place_ref)
+    pds_parts = split(pds[1])
+    got_poly = False
+    for rep_id in _step_ref_list(pds_parts[2] if len(pds_parts) > 2 else ""):
+      rep = raw_map.get(rep_id)
+      if not rep or rep[0] != "IFCSHAPEREPRESENTATION":
+        continue
+      rep_parts = split(rep[1])
+      for item_id in _step_ref_list(rep_parts[3] if len(rep_parts) > 3 else ""):
+        item = raw_map.get(item_id)
+        if not item:
+          continue
+        if item[0] == "IFCEXTRUDEDAREASOLID":
+          ex = split(item[1])
+          poly = profile_poly(_step_ref(ex[0])) if ex else None
+          if poly:
+            if len(ex) > 1:
+              poly = _t2_apply(axis_t(_step_ref(ex[1])), poly)
+            out.append((label, et, _t2_apply(world_t, poly)))
+            got_poly = True
+        elif item[0] not in ("IFCPOLYLINE", "IFCGEOMETRICSET", "IFCBOUNDINGBOX"):
+          unsupported += 1
+    if not got_poly:
+      continue
+    if len(out) >= MAX_FOOTPRINTS:
+      break
+  return out, unsupported
+
+
+def ifc_footprint_overlaps(
+    footprints: list[tuple[str, str, list[tuple[float, float]]]],
+    max_report: int = 12,
+) -> list[str]:
+  """Returns human-readable lines for each overlapping pair of footprints."""
+  lines: list[str] = []
+  seen: set[tuple[str, str]] = set()
+  for i in range(len(footprints)):
+    la, ta, pa = footprints[i]
+    for j in range(i + 1, len(footprints)):
+      lb, tb, pb = footprints[j]
+      if la == lb or (la, lb) in seen or (lb, la) in seen:
+        continue
+      if polygons_overlap(pa, pb):
+        seen.add((la, lb))
+        ax0, ay0, ax1, ay1 = _poly_bbox(pa)
+        bx0, by0, bx1, by1 = _poly_bbox(pb)
+        dx = min(ax1, bx1) - max(ax0, bx0)
+        dy = min(ay1, by1) - max(ay0, by0)
+        lines.append(
+            f"'{la}' ({ta}) overlaps '{lb}' ({tb}); bbox intersection"
+            f" {dx:.2f} x {dy:.2f} model units"
+        )
+        if len(lines) >= max_report:
+          return lines
+  return lines
 
 
 class EngineeringLedger:
@@ -982,8 +1242,18 @@ class DocumentInspector:
           " IFCBUILDINGSTOREY) found."
       )
 
+    footprints, unsupported_reps = ifc_footprints(raw_map)
+    overlap_lines = ifc_footprint_overlaps(footprints) if len(footprints) >= 2 else []
+    for line in overlap_lines:
+      warnings.append(
+          "[WARNING] 2D footprint overlap (plan view): " + line +
+          ". Buildings, roads, and equipment pads must not share interior"
+          " area unless the task explicitly allows it — verify and fix."
+      )
+
     out = [
         f"IFC Audit: {path} | schema={schema_name} | entities={sum(entities.values())}"
+        f" | footprints={len(footprints)} | unsupported_reps={unsupported_reps}"
         f" | critical={len(critical)} | warnings={len(warnings)}"
     ]
     if critical or warnings:

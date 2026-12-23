@@ -129,6 +129,10 @@ TOOL_RESULT_CHARS = 18_000
 DIRECT_MCP_CHARS = 40_000
 MAX_TOOLS = 128
 KEEP_RECENT_RESULTS = 8
+COMPACT_COOLDOWN_TURNS = int(os.environ.get("COMPACT_COOLDOWN_TURNS", "12"))
+FALLBACK_TRIM_TARGET = 0.65
+FALLBACK_KEEP_RECENT = 3
+WRITE_PAYLOAD_MIN_CHARS = 2000
 FINISH_MARGIN_SEC = 180
 CHECK_SHARE = 0.20
 MIN_VERIFY_SEC = 180
@@ -1346,6 +1350,7 @@ class RoleAgent:
     self.large_heredoc_writes = 0
     self.write_file_py_calls = 0
     self.large_write_file_calls = 0
+    self._compact_cooldown_until = 0
     self.edit_file_uses = 0
     self.efficiency_nudge_stage = 0
 
@@ -1495,6 +1500,14 @@ class RoleAgent:
         else max(self.prompt_tokens, self.estimate_prompt_tokens())
     )
     if cur > self.compact_at():
+      # v0.6: after a fallback trim or failed summary, give the (now rewritten)
+      # prefix time to re-warm the KV cache instead of re-trimming every turn.
+      if (
+          ENABLE_CACHE_SAFE_COMPACT
+          and self.turn_count < self._compact_cooldown_until
+          and cur < int(self.compact_at() * 1.15)
+      ):
+        return
       await self.compact(reserve_sec=reserve_sec)
 
   async def run_prompt(
@@ -1948,6 +1961,7 @@ class RoleAgent:
       head: str | None = None,
       max_output_override: int | None = None,
       effort_override: str | None = None,
+      use_tools: bool = True,
   ) -> Reply:
     left = self.session.time_left()
     self.max_output = self.output_limit()
@@ -1958,14 +1972,21 @@ class RoleAgent:
     async def read():
       if self.responses:
         await self.respond(
-            reply, messages, tool_choice, effort_override=effort_override
+            reply,
+            messages,
+            tool_choice,
+            effort_override=effort_override,
+            use_tools=use_tools,
         )
         return
       stream = await client.chat.completions.create(
           model=MODEL,
           messages=marked(messages),
-          tools=self.tools,
-          tool_choice=tool_choice,
+          **(
+              {"tools": self.tools, "tool_choice": tool_choice}
+              if use_tools
+              else {}
+          ),
           stream=True,
           stream_options={"include_usage": True},
           **self._effort_kwargs(effort_override),
@@ -2026,16 +2047,23 @@ class RoleAgent:
       messages: list[dict[str, Any]],
       tool_choice: str,
       effort_override: str | None = None,
+      use_tools: bool = True,
   ) -> None:
     effort = self._effort_kwargs(effort_override).get("reasoning_effort")
     stream = await client.responses.create(
         model=MODEL,
         input=response_input(messages),
-        tools=[
-            {"type": "function", **t["function"], "strict": False}
-            for t in self.tools
-        ],
-        tool_choice=tool_choice,
+        **(
+            {
+                "tools": [
+                    {"type": "function", **t["function"], "strict": False}
+                    for t in self.tools
+                ],
+                "tool_choice": tool_choice,
+            }
+            if use_tools
+            else {}
+        ),
         stream=True,
         store=False,
         include=["reasoning.encrypted_content"],
@@ -2109,19 +2137,29 @@ class RoleAgent:
     return [m for m in self.messages[last:] if m["role"] == "tool"]
 
   def _trim_old_tool_results(
-      self, force: bool, target_tokens: int | None = None
+      self,
+      force: bool,
+      target_tokens: int | None = None,
+      keep_recent: int = KEEP_RECENT_RESULTS,
+      size_hint: int | None = None,
   ) -> list[int]:
     unread = {id(m) for m in self.unread()}
     results = [
         (n, m) for n, m in enumerate(self.messages) if m["role"] == "tool"
     ]
     cuts: list[int] = []
-    size = max(
-        self.estimate_prompt_tokens(), self.prompt_tokens if force else 0
+    size = (
+        size_hint
+        if size_hint is not None
+        else max(
+            self.estimate_prompt_tokens(), self.prompt_tokens if force else 0
+        )
     )
-    for n, m in results if force else results[:-KEEP_RECENT_RESULTS]:
-      if force and target_tokens is not None and size <= target_tokens:
+    for n, m in results if force else results[:-keep_recent]:
+      if target_tokens is not None and size <= target_tokens:
         break
+      if "[... trimmed to save context" in m["content"]:
+        continue
       if len(m["content"]) > 600 and id(m) not in unread:
         size -= (len(m["content"]) - 400) // 4
         m["content"] = (
@@ -2131,6 +2169,123 @@ class RoleAgent:
         cuts.append(n)
     return cuts
 
+  def _trim_old_write_payloads(self, keep_tail: int = 6) -> int:
+    """Replaces huge old `write_file` contents with a short placeholder.
+
+    Full-script `write_file` payloads (often 20k+ tokens each) are the bulk of
+    long-context growth, and trimming only tool *results* never reclaims them.
+    The files themselves stay on disk. Returns the estimated tokens saved.
+    """
+    saved_chars = 0
+    limit = max(0, len(self.messages) - keep_tail)
+    for m in self.messages[:limit]:
+      if m.get("role") != "assistant":
+        continue
+      for call in m.get("tool_calls") or []:
+        fn = call.get("function") or {}
+        if fn.get("name") != "write_file":
+          continue
+        raw = fn.get("arguments") or ""
+        if len(raw) < WRITE_PAYLOAD_MIN_CHARS:
+          continue
+        try:
+          args = json.loads(raw)
+        except ValueError:
+          continue
+        content = args.get("content")
+        if not isinstance(content, str) or len(content) < WRITE_PAYLOAD_MIN_CHARS:
+          continue
+        args["content"] = (
+            f"[{len(content)} chars written to {args.get('path', 'file')};"
+            " omitted to save context — read the file from disk if needed]"
+        )
+        new_raw = json.dumps(args, ensure_ascii=False)
+        saved_chars += max(0, len(raw) - len(new_raw))
+        fn["arguments"] = new_raw
+    return saved_chars // 4
+
+  @staticmethod
+  def _render_transcript(
+      messages: list[dict[str, Any]],
+      tool_chars: int = 1200,
+      text_chars: int = 2500,
+  ) -> str:
+    """Renders chat messages as plain text for a tool-free summary request."""
+    lines: list[str] = []
+    first_user = True
+    for m in messages:
+      role = m.get("role")
+      content = m.get("content")
+      if isinstance(content, list):
+        content = " ".join(
+            str(p.get("text", "")) for p in content if isinstance(p, dict)
+        )
+      content = str(content or "")
+      if role == "system":
+        continue
+      if role == "user":
+        limit = 20_000 if first_user else text_chars * 2
+        first_user = False
+        lines.append(f"[USER] {content[:limit]}")
+      elif role == "assistant":
+        calls = []
+        for c in m.get("tool_calls") or []:
+          fn = c.get("function") or {}
+          calls.append(
+              f"{fn.get('name', '?')}({str(fn.get('arguments', ''))[:400]})"
+          )
+        tail = f" TOOL_CALLS: {'; '.join(calls)}" if calls else ""
+        lines.append(f"[ASSISTANT] {content[:text_chars]}{tail}")
+      elif role == "tool":
+        lines.append(f"[TOOL RESULT] {clip(content, tool_chars)}")
+    return "\n".join(lines)
+
+  async def _request_notes(
+      self, cut: int, reserve_sec: float
+  ) -> tuple[str, str | None]:
+    """Asks the model for handoff notes; falls back to a tool-free transcript."""
+    for label in ("cached-prefix", "transcript"):
+      try:
+        if label == "cached-prefix":
+          notes = await self.stream(
+              self.messages[:cut]
+              + [{"role": "user", "content": prompts.SUMMARY_PROMPT}],
+              "none",
+              reserve_sec,
+              max_output_override=12000,
+              effort_override="low",
+          )
+        else:
+          transcript = self._render_transcript(self.messages[:cut])
+          notes = await self.stream(
+              [{
+                  "role": "user",
+                  "content": (
+                      "Below is the transcript of an engineering agent's earlier"
+                      f" work.\n\n{transcript}\n\n{prompts.SUMMARY_PROMPT}"
+                  ),
+              }],
+              "none",
+              reserve_sec,
+              max_output_override=12000,
+              effort_override="low",
+              use_tools=False,
+          )
+      except (openai.APIError, StreamCut, asyncio.TimeoutError) as exc:
+        await self.session.log(
+            f"context[{self.phase}]: {label} notes failed ({str(exc)[:180]})"
+        )
+        continue
+      await self.report(notes)
+      text = visible(notes.text)
+      if notes.finish is not None and text:
+        return text, notes.finish
+      await self.session.log(
+          f"context[{self.phase}]: {label} notes empty (finish={notes.finish},"
+          f" reasoning_chars={len(notes.reasoning)}, calls={len(notes.calls)})"
+      )
+    return "", None
+
   async def _atomic_summarize(self, reserve_sec: float) -> bool:
     cut = len(self.messages) - 6
     while cut > 3 and self.messages[cut]["role"] == "tool":
@@ -2138,25 +2293,10 @@ class RoleAgent:
     if cut < 10:
       return False
     before_tok = self.current_prompt_tokens()
-    try:
-      notes = await self.stream(
-          self.messages[:cut]
-          + [{"role": "user", "content": prompts.SUMMARY_PROMPT}],
-          "none",
-          reserve_sec,
-          max_output_override=12000,
-          effort_override="low",
-      )
-    except (openai.APIError, StreamCut, asyncio.TimeoutError) as exc:
-      await self.session.log(
-          f"context[{self.phase}]: notes failed ({str(exc)[:180]})"
-      )
+    text, finish = await self._request_notes(cut, reserve_sec)
+    if finish is None or not text:
       return False
-    await self.report(notes)
-    text = visible(notes.text)
-    if notes.finish is None or not text:
-      return False
-    if notes.finish == "length":
+    if finish == "length":
       text += "\n[notes truncated at output limit]"
     ledger_snapshot = (
         self.rt.ledger.render_compact() if ENABLE_LEDGER else ""
@@ -2193,14 +2333,27 @@ class RoleAgent:
       if await self._atomic_summarize(reserve_sec):
         return True
       # Fallback only when message history is too short to summarize or
-      # summarization failed: batch-trim all eligible old tool outputs at once.
-      cuts = self._trim_old_tool_results(force=False)
-      if cuts:
+      # summarization failed. v0.6: reclaim context in ONE shot (old write_file
+      # payloads + old tool results down to ~65% of the threshold) and then
+      # cool down, instead of nibbling one result per turn (cache thrash).
+      saved = self._trim_old_write_payloads()
+      target = int(self.compact_at() * FALLBACK_TRIM_TARGET)
+      cuts = self._trim_old_tool_results(
+          force=False,
+          target_tokens=target,
+          keep_recent=FALLBACK_KEEP_RECENT,
+          size_hint=max(0, self.current_prompt_tokens() - saved),
+      )
+      self._compact_cooldown_until = self.turn_count + (
+          COMPACT_COOLDOWN_TURNS if (cuts or saved) else 6
+      )
+      if cuts or saved:
         self.prompt_tokens = 0
         self._last_measured_len = 0
         msg = (
             f"context[{self.phase}]: fallback batch-trimmed {len(cuts)} old"
-            " tool results"
+            f" tool results + ~{saved} tokens of write_file payloads"
+            f" (cooldown {COMPACT_COOLDOWN_TURNS} turns)"
         )
         print(f"[{msg}]", file=sys.stderr, flush=True)
         await self.session.log(msg)

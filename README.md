@@ -39,6 +39,12 @@ An open-source (Apache 2.0) autonomous agent harness built for **Google - Agent 
 | `PACING_TURN_1` / `_2` / `_3` | `"30"` / `"60"` / `"90"` | Deliverable assembly, audit/register check, and urgent wrap-up checkpoints |
 | `ENABLE_ADAPTIVE_EFFORT` | `"1"` | Lower effort during initial file discovery, high during solve & audit |
 | `COMPACT_AT_TOKENS` | `"140000"` | Real prompt-token threshold before atomic compaction (auto-capped for 128k models) |
+| `COMPACT_COOLDOWN_TURNS` | `"12"` | v0.6: after a fallback trim, suppress repeated compaction so the rewritten prefix can re-warm the KV cache |
+
+## v0.6 Highlights
+
+- **Robust compaction (no cache thrash)**: if the cached-prefix summary comes back empty, retry with a plain-text, tool-free transcript; if both fail, reclaim context in ONE shot (old `write_file` payloads + old tool results down to 65% of the threshold) and cool down for `COMPACT_COOLDOWN_TURNS` turns instead of trimming one result per turn.
+- **Deterministic IFC plan-view clash audit**: `inspect_document(ifc, mode="audit")` extracts extruded-solid footprints (rectangle / circle / polyline profiles under rotated `IFCLOCALPLACEMENT` chains) and reports overlapping buildings, roads, and equipment pads — no model-written STEP parser needed.
 
 ## Quick Local Commands
 
